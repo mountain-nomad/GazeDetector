@@ -1,4 +1,4 @@
-"""Визуализация (FR-7). Начальная версия этапа 1: HUD с FPS и статусом источника.
+"""Визуализация (FR-7). Этап 1: HUD с FPS и статусом источника. Этап 2: точки век и радужек, bbox лица.
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
@@ -17,6 +17,15 @@ import numpy as np
 from numpy.typing import NDArray
 
 from src.config import OutputConfig
+from src.contracts import FaceLandmarks
+from src.face_landmarks import (
+    LEFT_EYE,
+    LEFT_IRIS,
+    LEFT_IRIS_CENTER,
+    RIGHT_EYE,
+    RIGHT_IRIS,
+    RIGHT_IRIS_CENTER,
+)
 
 Image = NDArray[np.uint8]
 
@@ -24,6 +33,8 @@ _GREEN = (0, 200, 0)
 _RED = (0, 0, 255)
 _WHITE = (255, 255, 255)
 _BLACK = (0, 0, 0)
+_YELLOW = (0, 220, 255)
+_GREY = (160, 160, 160)
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -46,15 +57,22 @@ class Overlay:
         self._mirror = cfg.mirror_display
 
     def render(
-        self, image: Image | None, hud: HudInfo, fallback_size: tuple[int, int] = (1280, 720)
+        self,
+        image: Image | None,
+        hud: HudInfo,
+        fallback_size: tuple[int, int] = (1280, 720),
+        face: FaceLandmarks | None = None,
     ) -> Image:
-        """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала."""
+        """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала.
+
+        `face` — точки лица этого кадра (этап 2), рисуются в координатах исходного кадра до зеркалирования.
+        """
         if image is None:
             canvas = self._placeholder(fallback_size)
         else:
             canvas = image.copy()
             if self._enabled:
-                self._draw_scene(canvas)
+                self._draw_scene(canvas, face)
             if self._mirror:
                 canvas = cv2.flip(canvas, 1)
         if self._enabled or image is None:
@@ -63,8 +81,10 @@ class Overlay:
 
     # ------------------------------------------------------------------ шаги отрисовки
 
-    def _draw_scene(self, canvas: Image) -> None:
-        """Геометрия в координатах исходного (незеркального) кадра. Этап 1: пусто."""
+    def _draw_scene(self, canvas: Image, face: FaceLandmarks | None) -> None:
+        """Геометрия в координатах исходного (незеркального) кадра. Этап 2: лицо."""
+        if face is not None:
+            _draw_face(canvas, face)
 
     def _draw_hud(self, canvas: Image, hud: HudInfo) -> None:
         scale = _font_scale(canvas)
@@ -91,6 +111,25 @@ class Overlay:
         (tw, th), _ = cv2.getTextSize(text, _FONT, scale, 2)
         _put_text(canvas, text, ((w - tw) // 2, (h + th) // 2), scale, _RED)
         return canvas
+
+
+def _draw_face(canvas: Image, face: FaceLandmarks) -> None:
+    """bbox лица, точки век (красные при моргании), окружности радужек и их центры."""
+    pts = face.landmarks_px
+    lw = max(1, round(canvas.shape[1] / 1280))
+    x1, y1, x2, y2 = (round(v) for v in face.bbox_px)
+    cv2.rectangle(canvas, (x1, y1), (x2, y2), _GREY, lw, cv2.LINE_AA)
+    eye_color = _RED if face.is_blink else _GREEN
+    for idx in (*LEFT_EYE, *RIGHT_EYE):
+        x, y = pts[idx, 0], pts[idx, 1]
+        cv2.circle(canvas, (round(x), round(y)), lw + 1, eye_color, -1, cv2.LINE_AA)
+    for center, ring in ((LEFT_IRIS_CENTER, LEFT_IRIS), (RIGHT_IRIS_CENTER, RIGHT_IRIS)):
+        cx, cy = float(pts[center, 0]), float(pts[center, 1])
+        # радиус радужки — среднее расстояние от центра до 4 точек контура
+        r = float(np.mean(np.hypot(pts[list(ring), 0] - cx, pts[list(ring), 1] - cy)))
+        c = (round(cx), round(cy))
+        cv2.circle(canvas, c, max(1, round(r)), _YELLOW, lw, cv2.LINE_AA)
+        cv2.circle(canvas, c, lw + 1, _YELLOW, -1, cv2.LINE_AA)
 
 
 def _font_scale(canvas: Image) -> float:

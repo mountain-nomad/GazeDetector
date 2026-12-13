@@ -75,12 +75,29 @@ class RobotConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class FaceRoiConfig:
+    """Этап 2: поиск и ведение лица во фрагменте кадра (дальние лица)."""
+
+    search_zoom: float
+    edge_margin: float
+    max_face_fraction: float
+    full_check_s: float
+    nearer_face_ratio: float
+
+
+@dataclass(frozen=True, slots=True)
 class FaceConfig:
     model_path: str
     max_faces: int
     iris_diameter_m: float
     ipd_m: float
     blink_threshold: float
+    model_url: str
+    """Откуда скачать модель, если файла model_path нет; пусто — не скачивать."""
+    min_detection_confidence: float
+    min_presence_confidence: float
+    min_tracking_confidence: float
+    roi: FaceRoiConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,12 +372,26 @@ def _parse_robot(s: _Section) -> RobotConfig:
 
 
 def _parse_face(s: _Section) -> FaceConfig:
+    r = s.section("roi")
+    roi = FaceRoiConfig(
+        search_zoom=r.float_("search_zoom", ge=1.0),
+        edge_margin=r.float_("edge_margin", ge=0.0, lt=0.5),
+        max_face_fraction=r.float_("max_face_fraction", gt=0.0, le=1.0),
+        full_check_s=r.float_("full_check_s", gt=0.0),
+        nearer_face_ratio=r.float_("nearer_face_ratio", ge=1.0),
+    )
+    r.warn_unknown()
     cfg = FaceConfig(
         model_path=s.str_("model_path"),
         max_faces=s.int_("max_faces", ge=1),
         iris_diameter_m=s.float_("iris_diameter_m", gt=0.0),
         ipd_m=s.float_("ipd_m", gt=0.0),
         blink_threshold=s.float_("blink_threshold", ge=0.0, le=1.0),
+        model_url=s.str_("model_url", allow_empty=True),
+        min_detection_confidence=s.float_("min_detection_confidence", ge=0.0, le=1.0),
+        min_presence_confidence=s.float_("min_presence_confidence", ge=0.0, le=1.0),
+        min_tracking_confidence=s.float_("min_tracking_confidence", ge=0.0, le=1.0),
+        roi=roi,
     )
     s.warn_unknown()
     return cfg
