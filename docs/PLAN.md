@@ -104,7 +104,7 @@ requirements.txt
 |---|---|---|---|---|
 | 0 | Контракты, конфиг, окружение | ✅ | — | `contracts.py`, `config.yaml`, `requirements.txt` |
 | 1 | Камера и OpenCV | ✅ | 0 | `VideoSource` → `Frame` |
-| 2 | MediaPipe Face Landmarks | ⬜ | 1 | `FaceLandmarks` |
+| 2 | MediaPipe Face Landmarks | ✅ | 1 | `FaceLandmarks` |
 | 3 | 3D-геометрия и Head Pose | ⬜ | 2 | `HeadPose` |
 | 4 | Gaze Estimation | ⬜ | 3 | `GazeObs` |
 | 5 | Object Detection & Tracking | ⬜ | 1 | `TrackedObject` (без 3D) |
@@ -184,6 +184,12 @@ requirements.txt
 - `cv2.solvePnP` по каноническим 3D-точкам лица (модель MediaPipe canonical face, в метрах) с **нашими**
   intrinsics. Матрица `facial_transformation_matrixes` из MediaPipe рассчитана на виртуальную камеру — для
   метрики не годится без пересчёта.
+- Первым делом вынести топологию лица (индексы век/радужек и др. из `src/face_landmarks.py`) в
+  `src/face_topology.py` **без импорта mediapipe**; `face_landmarks.py` и `overlay.py` импортируют оттуда.
+  Тогда `geometry.py`, `head_pose.py`, `gaze_estimator.py` и их тесты не тянут MediaPipe.
+- `FaceLandmarks.landmarks_px` всегда в пикселях полного кадра (ROI этапа 2 уже учтён) — intrinsics
+  брать по полному кадру, ничего не пересчитывать.
+- Дальние лица (1–1.5 м) детектор этапа 2 находит через ROI; замер Z на 1.0/1.5 м — реальным человеком.
 - Метрическая глубина: диаметр радужки ≈ `face.iris_diameter_m` (11.7 мм) → `Z = fx·d / iris_px`.
   На 1.5 м это ~5 px, поэтому: вход 1280×720, фьюжн с межзрачковым расстоянием (`face.ipd_m`) и
   глубиной из PnP, сглаживание по времени. Источник указывать в `HeadPose.depth_source`.
@@ -212,6 +218,9 @@ requirements.txt
   вебкамере ошибается на 5–10°. Поэтому **калибровка взгляда по пользователю фактически обязательна**
   (этап 9; здесь — заложить параметры смещений/усилений, которые калибровка будет подбирать).
 - Если точности не хватит — запасной путь: обученная модель (L2CS-Net и аналоги) с тем же контрактом.
+- Итоги этапа 2: (1) при смене фрагмента кадра (ROI) в `MediaPipeFaceDetector` точки на 1 кадр могут
+  дёрнуться — фильтр G не должен на это сильно реагировать; (2) при взгляде вниз (на объекты на столе)
+  растут `eyeBlink*` → ложные моргания; проверить `face.blink_threshold` на взгляде вниз.
 
 **Приёмка:**
 - [ ] Луч `G` из `E` рисуется на оверлее и правдоподобно следует за взглядом (видео/скриншоты).
@@ -276,7 +285,8 @@ requirements.txt
 - Цели: робот (`T_robot`, `robot.radius_m`) + все объекты из **свежего** снапшота
   (старше `objects.stale_after_s` — не использовать).
 - `θ_thr` — формула из раздела 1 (`decision.theta_base_deg`, `decision.theta_max_deg`).
-- Окно по `Frame.wall_ts`, длина `decision.window_s`. Кадры с морганием не голосуют.
+- Окно по `Frame.wall_ts`, длина `decision.window_s`. Кадры с морганием не голосуют
+  (с учётом ложных морганий при взгляде вниз — см. итоги этапа 2 в этапе 4).
   `NO_FACE`, если доля кадров без лица ≥ `decision.no_face_ratio`; иначе большинство среди
   `ROBOT/объекты/NONE`. `confidence` — доля голосов победителя; `theta_deg` — медиана θ победителя.
 - `TargetChangeEvent` — только при смене цели между секундами. Лог CSV: `time, target, theta_deg,

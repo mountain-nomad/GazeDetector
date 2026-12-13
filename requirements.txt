@@ -6,7 +6,7 @@ opencv-python
 pyyaml
 
 # этап 2–4: лицо и взгляд
-# mediapipe
+mediapipe
 
 # этап 5: детекция и трекинг
 # ultralytics

@@ -25,6 +25,17 @@ robot:
 
 face:
   model_path: models/face_landmarker.task
+  # этап 2: откуда скачать модель, если файла model_path нет ("" = не скачивать, ошибка при старте)
+  model_url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+  min_detection_confidence: 0.5   # этап 2: пороги MediaPipe FaceLandmarker, 0..1
+  min_presence_confidence: 0.5
+  min_tracking_confidence: 0.5
+  roi:                    # этап 2: дальние лица (>~1 м при 1280x720) детектор MediaPipe на полном кадре не находит
+    search_zoom: 2.0      # нет лица → перебор: полный кадр / фрагменты W/zoom × H/zoom; 1.0 = только полный кадр
+    edge_margin: 0.1      # лицо ближе этой доли фрагмента к его краю → фрагмент перецентрируется
+    max_face_fraction: 0.5   # лицо больше этой доли фрагмента → снова полный кадр
+    full_check_s: 1.0     # в режиме фрагмента раз в N с искать на полном кадре лицо ближе
+    nearer_face_ratio: 1.25   # лицо на полном кадре крупнее ведомого во столько раз → переключиться на него
   max_faces: 3            # из нескольких выбирается ближайшее
   iris_diameter_m: 0.0117
   ipd_m: 0.063            # межзрачковое расстояние
