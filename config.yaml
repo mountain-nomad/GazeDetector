@@ -13,6 +13,7 @@ source:
   reconnect:
     initial_delay_s: 0.5
     max_delay_s: 5.0
+    read_timeout_s: 5.0   # этап 1: таймаут открытия/чтения url-источника (OpenCV FFmpeg)
 
 camera:
   hfov_deg: 70.0          # используется, пока нет калибровки: fx = w / (2·tan(hfov/2))
