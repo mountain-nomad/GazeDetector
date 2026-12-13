@@ -1,0 +1,567 @@
+"""Загрузка и валидация config.yaml (этап 1).
+
+Каждая секция конфига — frozen-датакласс; корень — `AppConfig`. Все ключи, которые есть в репозиторном
+`config.yaml`, обязательны: значения по умолчанию в коде не дублируются (конфиг — единственный источник
+настроек). Неизвестные ключи не ошибка, а warning — следующие этапы добавляют свои ключи и расширяют
+датаклассы здесь.
+
+Использование:
+    cfg = load_config("config.yaml")
+    src_cfg = resolve_source(cfg.source, "--source value or None")
+    cam = intrinsics_for(cfg.camera, width, height)   # по фактическому размеру кадра
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import yaml
+
+from src.contracts import CameraIntrinsics, target_name
+
+log = logging.getLogger(__name__)
+
+SourceType = Literal["webcam", "file", "url"]
+SOURCE_TYPES: tuple[str, ...] = ("webcam", "file", "url")
+DEVICES: tuple[str, ...] = ("auto", "cpu", "mps", "cuda")
+DEPTH_METHODS: tuple[str, ...] = ("size_prior", "monocular", "fused")
+URL_SCHEMES: tuple[str, ...] = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://", "udp://", "tcp://")
+
+
+class ConfigError(ValueError):
+    """Ошибка конфига; сообщение начинается с пути ключа, напр. `source.reconnect.max_delay_s: ...`."""
+
+
+# --------------------------------------------------------------------------- датаклассы секций
+
+
+@dataclass(frozen=True, slots=True)
+class ReconnectConfig:
+    initial_delay_s: float
+    max_delay_s: float
+    read_timeout_s: float
+    """Таймаут открытия/чтения url-источника (OpenCV FFmpeg)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceConfig:
+    type: SourceType
+    webcam_index: int
+    file_path: str
+    url: str
+    width: int
+    height: int
+    fps: float
+    realtime_file_playback: bool
+    reconnect: ReconnectConfig
+
+
+@dataclass(frozen=True, slots=True)
+class CameraConfig:
+    hfov_deg: float
+    intrinsics: CameraIntrinsics | None
+    """Калибровка (этап 9) или None — тогда intrinsics считаются из hfov_deg."""
+
+
+@dataclass(frozen=True, slots=True)
+class RobotConfig:
+    offset_m: tuple[float, float, float]
+    radius_m: float
+
+
+@dataclass(frozen=True, slots=True)
+class FaceConfig:
+    model_path: str
+    max_faces: int
+    iris_diameter_m: float
+    ipd_m: float
+    blink_threshold: float
+
+
+@dataclass(frozen=True, slots=True)
+class SmoothingConfig:
+    type: str
+    min_cutoff: float
+    beta: float
+
+
+@dataclass(frozen=True, slots=True)
+class EyeGainConfig:
+    yaw: float
+    pitch: float
+
+
+@dataclass(frozen=True, slots=True)
+class GazeConfig:
+    smoothing: SmoothingConfig
+    eye_gain: EyeGainConfig
+    calibration_file: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DetectorConfig:
+    model: str
+    conf: float
+    imgsz: int
+    rate_hz: float
+    device: str
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerConfig:
+    type: str
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectPrompt:
+    label: str
+    """Имя в выводе (target_name(label) → 'BALL')."""
+    prompts: tuple[str, ...]
+    """Тексты для open-vocabulary детектора."""
+    typical_size_m: float
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectsConfig:
+    detector: DetectorConfig
+    tracker: TrackerConfig
+    ignore_face_overlap_iou: float
+    stale_after_s: float
+    prompts: tuple[ObjectPrompt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DepthConfig:
+    method: str
+    model: str
+    device: str
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionConfig:
+    theta_base_deg: float
+    theta_max_deg: float
+    window_s: float
+    no_face_ratio: float
+
+
+@dataclass(frozen=True, slots=True)
+class EventsConfig:
+    callback: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OutputConfig:
+    log_path: str
+    overlay: bool
+    mirror_display: bool
+    events: EventsConfig
+
+
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+    enabled: bool
+    save_video: bool
+
+    @property
+    def may_save_video(self) -> bool:
+        """Приватность: видео можно писать только при enabled && save_video."""
+        return self.enabled and self.save_video
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    source: SourceConfig
+    camera: CameraConfig
+    robot: RobotConfig
+    face: FaceConfig
+    gaze: GazeConfig
+    objects: ObjectsConfig
+    depth: DepthConfig
+    decision: DecisionConfig
+    output: OutputConfig
+    debug: DebugConfig
+
+
+# --------------------------------------------------------------------------- чтение секций
+
+
+class _Section:
+    """Читает ключи одной секции, проверяет типы и запоминает прочитанные ключи (для warning о лишних)."""
+
+    def __init__(self, data: Any, path: str) -> None:
+        if not isinstance(data, Mapping):
+            raise ConfigError(f"{path or '<root>'}: expected a mapping, got {type(data).__name__}")
+        self._data: Mapping[str, Any] = data
+        self._path = path
+        self._used: set[str] = set()
+
+    def _key(self, key: str) -> str:
+        return f"{self._path}.{key}" if self._path else key
+
+    def raw(self, key: str) -> Any:
+        self._used.add(key)
+        if key not in self._data:
+            raise ConfigError(f"{self._key(key)}: missing required key")
+        return self._data[key]
+
+    def section(self, key: str) -> _Section:
+        return _Section(self.raw(key), self._key(key))
+
+    def str_(self, key: str, *, choices: tuple[str, ...] | None = None, allow_empty: bool = False) -> str:
+        value = self.raw(key)
+        if not isinstance(value, str):
+            raise ConfigError(f"{self._key(key)}: expected a string, got {value!r}")
+        if not allow_empty and not value.strip():
+            raise ConfigError(f"{self._key(key)}: must not be empty")
+        if choices is not None and value not in choices:
+            raise ConfigError(f"{self._key(key)}: {value!r} is not one of {list(choices)}")
+        return value
+
+    def opt_str(self, key: str) -> str | None:
+        value = self.raw(key)
+        if value is None:
+            return None
+        return self.str_(key)
+
+    def bool_(self, key: str) -> bool:
+        value = self.raw(key)
+        if not isinstance(value, bool):
+            raise ConfigError(f"{self._key(key)}: expected true/false, got {value!r}")
+        return value
+
+    def int_(self, key: str, *, ge: int | None = None) -> int:
+        value = self.raw(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{self._key(key)}: expected an integer, got {value!r}")
+        if ge is not None and value < ge:
+            raise ConfigError(f"{self._key(key)}: must be >= {ge}, got {value}")
+        return value
+
+    def float_(
+        self,
+        key: str,
+        *,
+        gt: float | None = None,
+        ge: float | None = None,
+        lt: float | None = None,
+        le: float | None = None,
+    ) -> float:
+        return _check_float(self.raw(key), self._key(key), gt=gt, ge=ge, lt=lt, le=le)
+
+    def warn_unknown(self) -> None:
+        for key in self._data:
+            if key not in self._used:
+                log.warning("config: unknown key %r ignored", self._key(str(key)))
+
+
+def _check_float(
+    value: Any,
+    key: str,
+    *,
+    gt: float | None = None,
+    ge: float | None = None,
+    lt: float | None = None,
+    le: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError(f"{key}: expected a number, got {value!r}")
+    x = float(value)
+    if not math.isfinite(x):
+        raise ConfigError(f"{key}: must be finite, got {value!r}")
+    if gt is not None and not x > gt:
+        raise ConfigError(f"{key}: must be > {gt}, got {x}")
+    if ge is not None and not x >= ge:
+        raise ConfigError(f"{key}: must be >= {ge}, got {x}")
+    if lt is not None and not x < lt:
+        raise ConfigError(f"{key}: must be < {lt}, got {x}")
+    if le is not None and not x <= le:
+        raise ConfigError(f"{key}: must be <= {le}, got {x}")
+    return x
+
+
+def _parse_source(s: _Section) -> SourceConfig:
+    r = s.section("reconnect")
+    reconnect = ReconnectConfig(
+        initial_delay_s=r.float_("initial_delay_s", gt=0.0),
+        max_delay_s=r.float_("max_delay_s", gt=0.0),
+        read_timeout_s=r.float_("read_timeout_s", gt=0.0),
+    )
+    if reconnect.max_delay_s < reconnect.initial_delay_s:
+        raise ConfigError("source.reconnect.max_delay_s: must be >= initial_delay_s")
+    r.warn_unknown()
+    cfg = SourceConfig(
+        type=cast(SourceType, s.str_("type", choices=SOURCE_TYPES)),
+        webcam_index=s.int_("webcam_index", ge=0),
+        file_path=s.str_("file_path", allow_empty=True),
+        url=s.str_("url", allow_empty=True),
+        width=s.int_("width", ge=1),
+        height=s.int_("height", ge=1),
+        fps=s.float_("fps", gt=0.0),
+        realtime_file_playback=s.bool_("realtime_file_playback"),
+        reconnect=reconnect,
+    )
+    if cfg.type == "file" and not cfg.file_path.strip():
+        raise ConfigError("source.file_path: required when source.type is 'file'")
+    if cfg.type == "url" and not cfg.url.strip():
+        raise ConfigError("source.url: required when source.type is 'url'")
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_intrinsics(value: Any) -> CameraIntrinsics | None:
+    if value is None:
+        return None
+    s = _Section(value, "camera.intrinsics")
+    dist_raw = s.raw("dist") if "dist" in value else []
+    if not isinstance(dist_raw, list | tuple):
+        raise ConfigError(f"camera.intrinsics.dist: expected a list, got {dist_raw!r}")
+    dist = tuple(_check_float(d, f"camera.intrinsics.dist[{i}]") for i, d in enumerate(dist_raw))
+    intr = CameraIntrinsics(
+        fx=s.float_("fx", gt=0.0),
+        fy=s.float_("fy", gt=0.0),
+        cx=s.float_("cx"),
+        cy=s.float_("cy"),
+        width=s.int_("width", ge=1),
+        height=s.int_("height", ge=1),
+        dist=dist,
+    )
+    s.warn_unknown()
+    return intr
+
+
+def _parse_camera(s: _Section) -> CameraConfig:
+    cfg = CameraConfig(
+        hfov_deg=s.float_("hfov_deg", gt=0.0, lt=180.0),
+        intrinsics=_parse_intrinsics(s.raw("intrinsics")),
+    )
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_robot(s: _Section) -> RobotConfig:
+    offset = s.raw("offset_m")
+    if not isinstance(offset, list | tuple) or len(offset) != 3:
+        raise ConfigError(f"robot.offset_m: expected [x, y, z], got {offset!r}")
+    x, y, z = (_check_float(v, f"robot.offset_m[{i}]") for i, v in enumerate(offset))
+    cfg = RobotConfig(offset_m=(x, y, z), radius_m=s.float_("radius_m", gt=0.0))
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_face(s: _Section) -> FaceConfig:
+    cfg = FaceConfig(
+        model_path=s.str_("model_path"),
+        max_faces=s.int_("max_faces", ge=1),
+        iris_diameter_m=s.float_("iris_diameter_m", gt=0.0),
+        ipd_m=s.float_("ipd_m", gt=0.0),
+        blink_threshold=s.float_("blink_threshold", ge=0.0, le=1.0),
+    )
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_gaze(s: _Section) -> GazeConfig:
+    sm = s.section("smoothing")
+    smoothing = SmoothingConfig(
+        type=sm.str_("type"),
+        min_cutoff=sm.float_("min_cutoff", gt=0.0),
+        beta=sm.float_("beta", ge=0.0),
+    )
+    sm.warn_unknown()
+    eg = s.section("eye_gain")
+    eye_gain = EyeGainConfig(yaw=eg.float_("yaw"), pitch=eg.float_("pitch"))
+    eg.warn_unknown()
+    cfg = GazeConfig(smoothing=smoothing, eye_gain=eye_gain, calibration_file=s.opt_str("calibration_file"))
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_prompts(value: Any) -> tuple[ObjectPrompt, ...]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError("objects.prompts: expected a non-empty list")
+    result: list[ObjectPrompt] = []
+    seen: dict[str, str] = {}
+    for i, item in enumerate(value):
+        path = f"objects.prompts[{i}]"
+        s = _Section(item, path)
+        label = s.str_("label").strip()
+        try:
+            name = target_name(label)
+        except ValueError as e:
+            raise ConfigError(f"{path}.label: {e}") from e
+        if name in seen:
+            raise ConfigError(f"{path}.label: {label!r} duplicates label {seen[name]!r}")
+        seen[name] = label
+        prompts_raw = s.raw("prompts")
+        if not isinstance(prompts_raw, list) or not prompts_raw:
+            raise ConfigError(f"{path}.prompts: expected a non-empty list of strings")
+        prompts: list[str] = []
+        for j, p in enumerate(prompts_raw):
+            if not isinstance(p, str) or not p.strip():
+                raise ConfigError(f"{path}.prompts[{j}]: expected a non-empty string, got {p!r}")
+            prompts.append(p.strip())
+        result.append(
+            ObjectPrompt(
+                label=label, prompts=tuple(prompts), typical_size_m=s.float_("typical_size_m", gt=0.0)
+            )
+        )
+        s.warn_unknown()
+    return tuple(result)
+
+
+def _parse_objects(s: _Section) -> ObjectsConfig:
+    d = s.section("detector")
+    detector = DetectorConfig(
+        model=d.str_("model"),
+        conf=d.float_("conf", ge=0.0, le=1.0),
+        imgsz=d.int_("imgsz", ge=32),
+        rate_hz=d.float_("rate_hz", gt=0.0),
+        device=d.str_("device", choices=DEVICES),
+    )
+    d.warn_unknown()
+    t = s.section("tracker")
+    tracker = TrackerConfig(type=t.str_("type"))
+    t.warn_unknown()
+    cfg = ObjectsConfig(
+        detector=detector,
+        tracker=tracker,
+        ignore_face_overlap_iou=s.float_("ignore_face_overlap_iou", ge=0.0, le=1.0),
+        stale_after_s=s.float_("stale_after_s", gt=0.0),
+        prompts=_parse_prompts(s.raw("prompts")),
+    )
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_depth(s: _Section) -> DepthConfig:
+    cfg = DepthConfig(
+        method=s.str_("method", choices=DEPTH_METHODS),
+        model=s.str_("model"),
+        device=s.str_("device", choices=DEVICES),
+    )
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_decision(s: _Section) -> DecisionConfig:
+    cfg = DecisionConfig(
+        theta_base_deg=s.float_("theta_base_deg", gt=0.0, lt=180.0),
+        theta_max_deg=s.float_("theta_max_deg", gt=0.0, lt=180.0),
+        window_s=s.float_("window_s", gt=0.0),
+        no_face_ratio=s.float_("no_face_ratio", gt=0.0, le=1.0),
+    )
+    if cfg.theta_base_deg > cfg.theta_max_deg:
+        raise ConfigError("decision.theta_base_deg: must be <= theta_max_deg")
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_output(s: _Section) -> OutputConfig:
+    e = s.section("events")
+    events = EventsConfig(callback=e.bool_("callback"))
+    e.warn_unknown()
+    cfg = OutputConfig(
+        log_path=s.str_("log_path"),
+        overlay=s.bool_("overlay"),
+        mirror_display=s.bool_("mirror_display"),
+        events=events,
+    )
+    s.warn_unknown()
+    return cfg
+
+
+def _parse_debug(s: _Section) -> DebugConfig:
+    cfg = DebugConfig(enabled=s.bool_("enabled"), save_video=s.bool_("save_video"))
+    s.warn_unknown()
+    return cfg
+
+
+# --------------------------------------------------------------------------- публичный API
+
+
+def parse_config(data: Any) -> AppConfig:
+    """Конфиг из уже распарсенного YAML (dict). Бросает ConfigError."""
+    root = _Section(data, "")
+    cfg = AppConfig(
+        source=_parse_source(root.section("source")),
+        camera=_parse_camera(root.section("camera")),
+        robot=_parse_robot(root.section("robot")),
+        face=_parse_face(root.section("face")),
+        gaze=_parse_gaze(root.section("gaze")),
+        objects=_parse_objects(root.section("objects")),
+        depth=_parse_depth(root.section("depth")),
+        decision=_parse_decision(root.section("decision")),
+        output=_parse_output(root.section("output")),
+        debug=_parse_debug(root.section("debug")),
+    )
+    root.warn_unknown()
+    return cfg
+
+
+def load_config(path: str | Path = "config.yaml") -> AppConfig:
+    """Прочитать и провалидировать config.yaml. Бросает ConfigError (в т.ч. если файла нет)."""
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise ConfigError(f"cannot read config {p}: {e}") from e
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ConfigError(f"invalid YAML in {p}: {e}") from e
+    return parse_config(data)
+
+
+def intrinsics_for(cfg: CameraConfig, width: int, height: int) -> CameraIntrinsics:
+    """Intrinsics для кадра фактического размера width×height.
+
+    Калибровка того же размера — как есть; другого размера — масштабируется (fx, cx по ширине; fy, cy по
+    высоте). Без калибровки: fx = fy = w / (2·tan(hfov/2)), cx = w/2, cy = h/2.
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError(f"frame size must be positive, got {width}x{height}")
+    cal = cfg.intrinsics
+    if cal is not None:
+        if (cal.width, cal.height) == (width, height):
+            return cal
+        sx, sy = width / cal.width, height / cal.height
+        log.warning(
+            "camera.intrinsics calibrated for %dx%d, frame is %dx%d: scaling (sx=%.3f, sy=%.3f)",
+            cal.width,
+            cal.height,
+            width,
+            height,
+            sx,
+            sy,
+        )
+        return CameraIntrinsics(
+            fx=cal.fx * sx,
+            fy=cal.fy * sy,
+            cx=cal.cx * sx,
+            cy=cal.cy * sy,
+            width=width,
+            height=height,
+            dist=cal.dist,
+        )
+    f = width / (2.0 * math.tan(math.radians(cfg.hfov_deg) / 2.0))
+    return CameraIntrinsics(fx=f, fy=f, cx=width / 2.0, cy=height / 2.0, width=width, height=height)
+
+
+def resolve_source(cfg: SourceConfig, cli_value: str | None) -> SourceConfig:
+    """Перекрыть источник значением `--source`: цифры → webcam, URL → url, иначе → file."""
+    if cli_value is None:
+        return cfg
+    value = cli_value.strip()
+    if not value:
+        raise ConfigError("--source: must not be empty")
+    if value.isdigit():
+        return replace(cfg, type="webcam", webcam_index=int(value))
+    if value.lower().startswith(URL_SCHEMES):
+        return replace(cfg, type="url", url=value)
+    return replace(cfg, type="file", file_path=value)

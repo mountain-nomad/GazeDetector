@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Gazer — как определяется цель взгляда</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#fff; --ink:#1c2230; --muted:#667085; --line:#d9dde5;
+    --robot:#6d4aff; --ball:#e8590c; --toy:#0b8f6a; --gaze:#d6336c; --eye:#1c2230;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+  .page{width:1280px;margin:0 auto;padding:28px}
+  h1{font-size:24px;margin:0 0 4px}
+  .sub{color:var(--muted);margin:0 0 20px}
+  .grid{display:grid;grid-template-columns:820px 1fr;gap:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .card h2{font-size:15px;margin:0 0 10px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+  svg text{font-family:inherit}
+  .formula{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;background:#f1f3f8;border-radius:8px;padding:8px 10px;margin:6px 0}
+  .step{display:flex;gap:10px;margin:10px 0}
+  .num{flex:none;width:24px;height:24px;border-radius:50%;background:var(--ink);color:#fff;text-align:center;font-weight:600;font-size:13px;line-height:24px}
+  table{border-collapse:collapse;width:100%;font-size:14px}
+  th,td{padding:6px 8px;text-align:left;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase}
+  td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+  tr.win td{background:#fff4ec;font-weight:600}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+  .ok{color:#0b8f6a;font-weight:600}.no{color:#a0a6b3}
+  .strip{display:flex;gap:6px;margin-top:6px}
+  .chip{flex:1;text-align:center;border-radius:8px;padding:8px 0;font-size:12px;font-weight:600;color:#fff}
+  .chip.blink{background:#cfd4de;color:#555}
+  .chip.none{background:#9aa3b2}
+  .result{margin-top:10px;font-size:15px}
+  .result b{padding:2px 10px;border-radius:999px;background:var(--ball);color:#fff}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:6px;font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>Как Gazer решает, на что смотрит человек</h1>
+  <p class="sub">Вид сверху (ось X — вправо, Z — вперёд от камеры). Числа условные, для иллюстрации метода.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Сцена</h2>
+      <svg id="scene" width="788" height="600" viewBox="0 0 788 600"></svg>
+      <div class="legend">
+        <span>● E — точка между глазами</span>
+        <span>→ G — направление взгляда</span>
+        <span>→ V<sub>k</sub> — от глаз к цели</span>
+        <span>◔ — допустимый конус θ<sub>thr</sub></span>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:20px">
+      <div class="card">
+        <h2>Что считаем</h2>
+        <div class="step"><div class="num">1</div><div>Векторы от глаз до каждой цели
+          <div class="formula">V<sub>k</sub> = T<sub>k</sub> − E &nbsp;&nbsp; V<sub>robot</sub> = −C = −(E − T<sub>robot</sub>)</div></div></div>
+        <div class="step"><div class="num">2</div><div>Угол между взглядом и целью
+          <div class="formula">θ<sub>k</sub> = arccos( G·V<sub>k</sub> / |V<sub>k</sub>| )</div></div></div>
+        <div class="step"><div class="num">3</div><div>Допуск: база + угловой размер цели, не больше потолка
+          <div class="formula">θ<sub>thr</sub> = min( θ<sub>base</sub> + atan(r<sub>k</sub>/|V<sub>k</sub>|), θ<sub>max</sub> )</div></div></div>
+        <div class="step"><div class="num">4</div><div>Засчитаны те, у кого θ<sub>k</sub> &lt; θ<sub>thr</sub>. Побеждает с минимальным θ<sub>k</sub>.</div></div>
+      </div>
+
+      <div class="card">
+        <h2>Результат для этого кадра</h2>
+        <table id="tbl"></table>
+        <div class="legend" id="params"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px">
+    <h2>Раз в секунду: голосование по кадрам</h2>
+    <div class="strip" id="strip"></div>
+    <div class="result">Кадры с морганием не считаются. Больше всего голосов — <b>BALL</b>. Если лица нет во всех кадрах — NO_FACE; если лицо есть, но цель не засчитана — NONE.</div>
+  </div>
+</div>
+
+<script>
+const NS="http://www.w3.org/2000/svg";
+const svg=document.getElementById("scene");
+const el=(n,a={},t)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(t!==undefined)e.textContent=t;svg.appendChild(e);return e};
+const rad=d=>d*Math.PI/180, deg=r=>r*180/Math.PI;
+const SCALE=0.004; // м на пиксель (условно)
+const TH_BASE=8, TH_MAX=25, GAZE_ANGLE=163; // градусы
+
+const E={x:560,y:150};
+const targets=[
+  {name:"ROBOT",color:"#6d4aff",x:150,y:540,r:40},
+  {name:"BALL", color:"#e8590c",x:200,y:190,r:34},
+  {name:"TOY",  color:"#0b8f6a",x:680,y:500,r:28},
+];
+const ang=(dx,dy)=>deg(Math.atan2(dy,dx));
+const G={dx:Math.cos(rad(GAZE_ANGLE)),dy:Math.sin(rad(GAZE_ANGLE))};
+targets.forEach(t=>{
+  t.vx=t.x-E.x;t.vy=t.y-E.y;t.d=Math.hypot(t.vx,t.vy);
+  t.a=ang(t.vx,t.vy);
+  t.theta=deg(Math.acos((G.dx*t.vx+G.dy*t.vy)/t.d));
+  t.thr=Math.min(TH_BASE+deg(Math.atan(t.r/t.d)),TH_MAX);
+  t.ok=t.theta<t.thr;
+});
+const cand=targets.filter(t=>t.ok).sort((a,b)=>a.theta-b.theta);
+const winner=cand[0];
+
+// фон: сетка
+for(let x=0;x<=788;x+=60)el("line",{x1:x,y1:0,x2:x,y2:600,stroke:"#eef0f4"});
+for(let y=0;y<=600;y+=60)el("line",{x1:0,y1:y,x2:788,y2:y,stroke:"#eef0f4"});
+el("text",{x:12,y:22,fill:"#98a0b0","font-size":12},"↑ Z (вперёд)");
+el("text",{x:700,y:590,fill:"#98a0b0","font-size":12},"X (вправо) →");
+
+// конусы допуска
+const wedge=(t)=>{
+  const L=t.d+30,a1=rad(t.a-t.thr),a2=rad(t.a+t.thr);
+  const p1=[E.x+L*Math.cos(a1),E.y+L*Math.sin(a1)],p2=[E.x+L*Math.cos(a2),E.y+L*Math.sin(a2)];
+  el("path",{d:`M${E.x},${E.y} L${p1[0]},${p1[1]} A${L},${L} 0 0 1 ${p2[0]},${p2[1]} Z`,
+    fill:t.color,"fill-opacity":t.ok?.20:.09,stroke:t.color,"stroke-opacity":.5,"stroke-dasharray":"4 4"});
+};
+targets.forEach(wedge);
+
+// стрелка-маркер
+const defs=document.createElementNS(NS,"defs");
+defs.innerHTML=`<marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>`;
+svg.appendChild(defs);
+
+// векторы V_k
+targets.forEach(t=>{
+  const k=(t.d-t.r-6)/t.d;
+  el("line",{x1:E.x,y1:E.y,x2:E.x+t.vx*k,y2:E.y+t.vy*k,stroke:t.color,"stroke-width":2,"stroke-dasharray":"2 5","marker-end":"url(#ar)"});
+});
+
+// взгляд G
+const GL=330;
+el("line",{x1:E.x,y1:E.y,x2:E.x+G.dx*GL,y2:E.y+G.dy*GL,stroke:"#d6336c","stroke-width":4,"marker-end":"url(#ar)"});
+el("text",{x:E.x+G.dx*GL+6,y:E.y+G.dy*GL+30,fill:"#d6336c","font-size":16,"font-weight":700},"G");
+
+// дуги θ
+const arc=(t,R)=>{
+  const a1=rad(GAZE_ANGLE),a2=rad(t.a),sweep=a2>a1?1:0;
+  el("path",{d:`M${E.x+R*Math.cos(a1)},${E.y+R*Math.sin(a1)} A${R},${R} 0 0 ${sweep} ${E.x+R*Math.cos(a2)},${E.y+R*Math.sin(a2)}`,fill:"none",stroke:t.color,"stroke-width":2.5});
+  const am=(a1+a2)/2;
+  el("text",{x:E.x+(R+10)*Math.cos(am)-26,y:E.y+(R+10)*Math.sin(am)+(t.name==="ROBOT"?14:-4),fill:t.color,"font-size":13,"font-weight":700},`θ=${t.theta.toFixed(1)}°`);
+};
+arc(targets[1],110); arc(targets[0],150);
+
+// объекты
+targets.forEach(t=>{
+  el("circle",{cx:t.x,cy:t.y,r:t.r,fill:t.color,"fill-opacity":.18,stroke:t.color,"stroke-width":2.5});
+  el("circle",{cx:t.x,cy:t.y,r:4,fill:t.color});
+  el("text",{x:t.x,y:t.y-t.r-8,"text-anchor":"middle",fill:t.color,"font-size":14,"font-weight":700},
+     t.name==="ROBOT"?"ROBOT (камера, T_robot)":t.name==="BALL"?"BALL T₁":"TOY T₂");
+  el("text",{x:t.x,y:t.y+t.r+16,"text-anchor":"middle",fill:"#667085","font-size":12},`r = ${(t.r*SCALE).toFixed(2)} м`);
+});
+// камера
+el("rect",{x:targets[0].x-9,y:targets[0].y-6,width:18,height:12,rx:3,fill:"#6d4aff"});
+if(winner){
+  el("circle",{cx:winner.x,cy:winner.y,r:winner.r+8,fill:"none",stroke:winner.color,"stroke-width":2});
+  el("text",{x:winner.x,y:winner.y+winner.r+34,"text-anchor":"middle",fill:winner.color,"font-size":13,"font-weight":700},"✔ выбрана");
+}
+
+// человек (голова сверху) + E
+el("ellipse",{cx:E.x,cy:E.y-6,rx:34,ry:40,fill:"#fff",stroke:"#1c2230","stroke-width":2.5});
+el("circle",{cx:E.x-12,cy:E.y-8,r:5,fill:"#1c2230"});
+el("circle",{cx:E.x+12,cy:E.y-8,r:5,fill:"#1c2230"});
+el("circle",{cx:E.x,cy:E.y,r:6,fill:"#d6336c",stroke:"#fff","stroke-width":2});
+el("text",{x:E.x+44,y:E.y-40,fill:"#1c2230","font-size":15,"font-weight":700},"E — между глаз");
+
+// C: камера → глаза
+el("line",{x1:targets[0].x,y1:targets[0].y,x2:E.x,y2:E.y,stroke:"#98a0b0","stroke-width":1.5,"stroke-dasharray":"8 6"});
+el("text",{x:330,y:390,fill:"#98a0b0","font-size":13,transform:"rotate(-43 330 390)"},"C = E − T_robot (камера → глаза)");
+
+// таблица
+const rows=targets.map(t=>`<tr class="${t===winner?'win':''}">
+  <td><span class="dot" style="background:${t.color}"></span>${t.name}</td>
+  <td class="r">${(t.d*SCALE).toFixed(2)} м</td>
+  <td class="r">${t.theta.toFixed(1)}°</td>
+  <td class="r">${t.thr.toFixed(1)}°</td>
+  <td>${t.ok?'<span class="ok">засчитана</span>':'<span class="no">нет</span>'}</td></tr>`).join("");
+document.getElementById("tbl").innerHTML=
+  `<tr><th>Цель</th><th class="r">|V|</th><th class="r">θ</th><th class="r">порог</th><th>итог</th></tr>${rows}`;
+document.getElementById("params").innerHTML=
+  `<span>θ_base = ${TH_BASE}°</span><span>θ_max = ${TH_MAX}°</span><span>Победитель: <b style="color:${winner.color}">${winner.name}</b> (мин. θ среди засчитанных)</span>`;
+
+// полоса голосования
+const frames=["BALL","BALL","BALL","ROBOT","BALL","blink","BALL","BALL","NONE","BALL"];
+const col={BALL:"#e8590c",ROBOT:"#6d4aff",TOY:"#0b8f6a"};
+document.getElementById("strip").innerHTML=frames.map((f,i)=>{
+  const c=f==="blink"?"chip blink":f==="NONE"?"chip none":"chip";
+  const st=col[f]?`style="background:${col[f]}"`:"";
+  return `<div class="${c}" ${st}>${i+1}<br>${f==="blink"?"моргание":f}</div>`}).join("");
+</script>
+</body>
+</html>

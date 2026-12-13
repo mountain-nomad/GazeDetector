@@ -33,6 +33,6 @@ python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python -m src.main                       # webcam (once stage 1 is done)
 python -m src.main --source video.mp4    # file
-ruff check src tests evaluation
+ruff check . && ruff format --check .
 pytest
 ```
