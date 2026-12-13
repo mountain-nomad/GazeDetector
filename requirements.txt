@@ -1,0 +1,21 @@
+# Python 3.11. Новые зависимости добавлять в секцию своего этапа.
+
+# этап 0–1: ядро, камера, конфиг
+numpy
+opencv-python
+pyyaml
+
+# этап 2–4: лицо и взгляд
+# mediapipe
+
+# этап 5: детекция и трекинг
+# ultralytics
+# supervision
+
+# этап 6: глубина
+# torch
+# transformers
+
+# разработка
+pytest
+ruff

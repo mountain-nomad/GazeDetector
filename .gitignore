@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# веса моделей
+models/
+*.pt
+*.task
+*.onnx
+
+# логи и записи (приватность: видео людей в git не попадает, разметка — да)
+logs/
+recordings/*
+!recordings/.gitkeep
+!recordings/*.labels.csv

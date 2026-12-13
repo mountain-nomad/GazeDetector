@@ -1,0 +1,85 @@
+# Gazer — единый конфиг (FR-9). Все 3D-величины в метрах, углы в градусах.
+# Новый ключ можно добавить в своём этапе (с комментарием); смысл существующих ключей не менять без главного чата.
+
+source:
+  type: webcam            # webcam | file | url
+  webcam_index: 0
+  file_path: recordings/sample.mp4
+  url: ""                 # RTSP/HTTP — камера Moxie или камера на голове робота
+  width: 1280             # 1280x720 нужно для точной глубины по радужке на 1.5 м
+  height: 720
+  fps: 30
+  realtime_file_playback: true   # false = каждый кадр файла подряд (оффлайн / evaluate)
+  reconnect:
+    initial_delay_s: 0.5
+    max_delay_s: 5.0
+
+camera:
+  hfov_deg: 70.0          # используется, пока нет калибровки: fx = w / (2·tan(hfov/2))
+  intrinsics: null        # после калибровки (этап 9): {fx, fy, cx, cy, width, height, dist: [...]}
+
+robot:
+  offset_m: [0.0, 0.0, 0.0]   # от камеры до центра «лица» Moxie, в координатах камеры
+  radius_m: 0.10              # видимый радиус робота для порога θ
+
+face:
+  model_path: models/face_landmarker.task
+  max_faces: 3            # из нескольких выбирается ближайшее
+  iris_diameter_m: 0.0117
+  ipd_m: 0.063            # межзрачковое расстояние
+  blink_threshold: 0.5    # eyeBlinkLeft/Right blendshape
+
+gaze:
+  smoothing:
+    type: one_euro
+    min_cutoff: 1.0
+    beta: 0.05
+  eye_gain:               # перевод смещения радужки в угол глаза; уточняется калибровкой
+    yaw: 1.0
+    pitch: 1.0
+  calibration_file: null  # per-user калибровка взгляда (этап 9)
+
+objects:
+  detector:
+    model: yolov8s-worldv2.pt
+    conf: 0.25
+    imgsz: 640
+    rate_hz: 5
+    device: auto          # auto | cpu | mps | cuda
+  tracker:
+    type: bytetrack
+  ignore_face_overlap_iou: 0.3   # отбрасывать боксы, перекрывающие лицо
+  stale_after_s: 1.0             # снапшот объектов старше — не использовать в решении
+  # Открытый словарь: новый объект = новая запись. label — имя в выводе (BALL), prompts — тексты для детектора.
+  prompts:
+    - label: ball
+      prompts: ["ball"]
+      typical_size_m: 0.20
+    - label: toy
+      prompts: ["toy", "stuffed toy", "plush toy"]
+      typical_size_m: 0.15
+    - label: fork
+      prompts: ["fork"]
+      typical_size_m: 0.18
+
+depth:
+  method: fused           # size_prior | monocular | fused
+  model: depth-anything/Depth-Anything-V2-Small-hf
+  device: auto
+
+decision:
+  theta_base_deg: 8.0     # θ_thr = min(theta_base + atan(r / |V|), theta_max)
+  theta_max_deg: 25.0
+  window_s: 1.0
+  no_face_ratio: 0.5      # доля кадров без лица в окне, начиная с которой результат NO_FACE
+
+output:
+  log_path: logs/gaze_log.csv
+  overlay: true
+  mirror_display: true    # зеркалить только при показе
+  events:
+    callback: true
+
+debug:
+  enabled: false
+  save_video: false       # приватность: видео пишется только при enabled && save_video

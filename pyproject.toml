@@ -1,0 +1,13 @@
+# Только настройки инструментов; зависимости — в requirements.txt.
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM"]
+ignore = ["N802", "N803", "N806"]  # имена из математики (K, R, E, G, V_k) допустимы
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
