@@ -36,19 +36,18 @@ from numpy.typing import NDArray
 from src.config import FaceConfig, FaceRoiConfig
 from src.contracts import BBox, FaceLandmarks, Frame
 
+# Топология модели — в src/face_topology.py (без mediapipe); реэкспорт для совместимости.
+from src.face_topology import (  # noqa: F401
+    LEFT_EYE,
+    LEFT_IRIS,
+    LEFT_IRIS_CENTER,
+    N_LANDMARKS,
+    RIGHT_EYE,
+    RIGHT_IRIS,
+    RIGHT_IRIS_CENTER,
+)
+
 log = logging.getLogger(__name__)
-
-N_LANDMARKS = 478
-
-# Топология модели MediaPipe (не конфиг). Left/right — глаза ЧЕЛОВЕКА: на незеркальном кадре левый глаз
-# человека находится справа, x(LEFT_IRIS_CENTER) > x(RIGHT_IRIS_CENTER). Сверено с
-# mediapipe.tasks.python.vision.FaceLandmarksConnections (mediapipe 1.4.0).
-RIGHT_EYE: tuple[int, ...] = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
-LEFT_EYE: tuple[int, ...] = (263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466)
-RIGHT_IRIS_CENTER = 468
-RIGHT_IRIS: tuple[int, ...] = (469, 470, 471, 472)
-LEFT_IRIS_CENTER = 473
-LEFT_IRIS: tuple[int, ...] = (474, 475, 476, 477)
 
 BLINK_LEFT_KEY = "eyeBlinkLeft"
 BLINK_RIGHT_KEY = "eyeBlinkRight"

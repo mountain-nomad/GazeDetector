@@ -30,6 +30,7 @@ SourceType = Literal["webcam", "file", "url"]
 SOURCE_TYPES: tuple[str, ...] = ("webcam", "file", "url")
 DEVICES: tuple[str, ...] = ("auto", "cpu", "mps", "cuda")
 DEPTH_METHODS: tuple[str, ...] = ("size_prior", "monocular", "fused")
+FACE_DEPTH_METHODS: tuple[str, ...] = ("iris", "ipd", "pnp", "fused")
 URL_SCHEMES: tuple[str, ...] = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://", "udp://", "tcp://")
 
 
@@ -98,6 +99,36 @@ class FaceConfig:
     min_presence_confidence: float
     min_tracking_confidence: float
     roi: FaceRoiConfig
+
+
+@dataclass(frozen=True, slots=True)
+class FaceDepthSigmaConfig:
+    """Этап 3: относительное СКО оценки глубины лица из-за разброса размеров между людьми."""
+
+    iris: float
+    ipd: float
+    pnp: float
+
+
+@dataclass(frozen=True, slots=True)
+class OneEuroConfig:
+    min_cutoff: float
+    beta: float
+
+
+@dataclass(frozen=True, slots=True)
+class HeadPoseConfig:
+    """Этап 3: поза головы (solvePnP) и метрическая глубина лица."""
+
+    depth_method: str
+    """'iris' | 'ipd' | 'pnp' | 'fused'."""
+    landmark_noise_px: float
+    depth_rel_sigma: FaceDepthSigmaConfig
+    min_iris_px: float
+    max_reproj_rel: float
+    reset_after_s: float
+    smoothing: OneEuroConfig
+    """One Euro по ln Z."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +228,7 @@ class AppConfig:
     camera: CameraConfig
     robot: RobotConfig
     face: FaceConfig
+    head_pose: HeadPoseConfig
     gaze: GazeConfig
     objects: ObjectsConfig
     depth: DepthConfig
@@ -397,6 +429,28 @@ def _parse_face(s: _Section) -> FaceConfig:
     return cfg
 
 
+def _parse_head_pose(s: _Section) -> HeadPoseConfig:
+    sg = s.section("depth_rel_sigma")
+    sigma = FaceDepthSigmaConfig(
+        iris=sg.float_("iris", gt=0.0), ipd=sg.float_("ipd", gt=0.0), pnp=sg.float_("pnp", gt=0.0)
+    )
+    sg.warn_unknown()
+    sm = s.section("smoothing")
+    smoothing = OneEuroConfig(min_cutoff=sm.float_("min_cutoff", gt=0.0), beta=sm.float_("beta", ge=0.0))
+    sm.warn_unknown()
+    cfg = HeadPoseConfig(
+        depth_method=s.str_("depth_method", choices=FACE_DEPTH_METHODS),
+        landmark_noise_px=s.float_("landmark_noise_px", gt=0.0),
+        depth_rel_sigma=sigma,
+        min_iris_px=s.float_("min_iris_px", ge=0.0),
+        max_reproj_rel=s.float_("max_reproj_rel", gt=0.0),
+        reset_after_s=s.float_("reset_after_s", gt=0.0),
+        smoothing=smoothing,
+    )
+    s.warn_unknown()
+    return cfg
+
+
 def _parse_gaze(s: _Section) -> GazeConfig:
     sm = s.section("smoothing")
     smoothing = SmoothingConfig(
@@ -524,6 +578,7 @@ def parse_config(data: Any) -> AppConfig:
         camera=_parse_camera(root.section("camera")),
         robot=_parse_robot(root.section("robot")),
         face=_parse_face(root.section("face")),
+        head_pose=_parse_head_pose(root.section("head_pose")),
         gaze=_parse_gaze(root.section("gaze")),
         objects=_parse_objects(root.section("objects")),
         depth=_parse_depth(root.section("depth")),

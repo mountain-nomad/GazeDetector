@@ -92,6 +92,12 @@ def test_calibrated_intrinsics_same_size_and_scaled(raw: dict[str, Any]) -> None
         (lambda r: r["decision"].update(theta_base_deg=30.0), "theta_base_deg"),
         (lambda r: r["robot"].update(offset_m=[0, 0]), "robot.offset_m"),
         (lambda r: r["debug"].update(enabled="yes"), "debug.enabled"),
+        (lambda r: r["head_pose"].update(depth_method="stereo"), "head_pose.depth_method"),
+        (lambda r: r["head_pose"]["depth_rel_sigma"].update(iris=0), "head_pose.depth_rel_sigma.iris"),
+        (lambda r: r["head_pose"]["depth_rel_sigma"].pop("pnp"), "depth_rel_sigma.pnp: missing"),
+        (lambda r: r["head_pose"].update(max_reproj_rel=0), "head_pose.max_reproj_rel"),
+        (lambda r: r["head_pose"]["smoothing"].update(min_cutoff=0), "head_pose.smoothing.min_cutoff"),
+        (lambda r: r.pop("head_pose"), "head_pose: missing"),
     ],
 )
 def test_invalid_config(raw: dict[str, Any], mutate: Any, match: str) -> None:

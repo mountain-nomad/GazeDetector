@@ -1,4 +1,5 @@
 """Визуализация (FR-7). Этап 1: HUD с FPS и статусом источника. Этап 2: точки век и радужек, bbox лица.
+Этап 3: точка E и оси головы (X — красная, Y — зелёная, forward — синяя).
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
@@ -17,8 +18,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from src.config import OutputConfig
-from src.contracts import FaceLandmarks
-from src.face_landmarks import (
+from src.contracts import CameraIntrinsics, FaceLandmarks, HeadPose
+from src.face_topology import (
     LEFT_EYE,
     LEFT_IRIS,
     LEFT_IRIS_CENTER,
@@ -26,6 +27,7 @@ from src.face_landmarks import (
     RIGHT_IRIS,
     RIGHT_IRIS_CENTER,
 )
+from src.geometry import project
 
 Image = NDArray[np.uint8]
 
@@ -35,6 +37,12 @@ _WHITE = (255, 255, 255)
 _BLACK = (0, 0, 0)
 _YELLOW = (0, 220, 255)
 _GREY = (160, 160, 160)
+_BLUE = (255, 120, 0)
+_MAGENTA = (255, 0, 255)
+_AXIS_M = 0.06
+"""Длина осей X/Y головы на оверлее, м."""
+_FORWARD_M = 0.15
+"""Длина луча forward, м."""
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -62,17 +70,20 @@ class Overlay:
         hud: HudInfo,
         fallback_size: tuple[int, int] = (1280, 720),
         face: FaceLandmarks | None = None,
+        pose: HeadPose | None = None,
+        cam: CameraIntrinsics | None = None,
     ) -> Image:
         """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала.
 
-        `face` — точки лица этого кадра (этап 2), рисуются в координатах исходного кадра до зеркалирования.
+        `face` — точки лица этого кадра (этап 2), `pose` — поза головы (этап 3, рисуется при заданной `cam`);
+        всё рисуется в координатах исходного кадра до зеркалирования.
         """
         if image is None:
             canvas = self._placeholder(fallback_size)
         else:
             canvas = image.copy()
             if self._enabled:
-                self._draw_scene(canvas, face)
+                self._draw_scene(canvas, face, pose, cam)
             if self._mirror:
                 canvas = cv2.flip(canvas, 1)
         if self._enabled or image is None:
@@ -81,10 +92,18 @@ class Overlay:
 
     # ------------------------------------------------------------------ шаги отрисовки
 
-    def _draw_scene(self, canvas: Image, face: FaceLandmarks | None) -> None:
-        """Геометрия в координатах исходного (незеркального) кадра. Этап 2: лицо."""
+    def _draw_scene(
+        self,
+        canvas: Image,
+        face: FaceLandmarks | None,
+        pose: HeadPose | None = None,
+        cam: CameraIntrinsics | None = None,
+    ) -> None:
+        """Геометрия в координатах исходного (незеркального) кадра. Этап 2: лицо. Этап 3: поза головы."""
         if face is not None:
             _draw_face(canvas, face)
+        if pose is not None and cam is not None:
+            _draw_head_pose(canvas, pose, cam)
 
     def _draw_hud(self, canvas: Image, hud: HudInfo) -> None:
         scale = _font_scale(canvas)
@@ -130,6 +149,27 @@ def _draw_face(canvas: Image, face: FaceLandmarks) -> None:
         c = (round(cx), round(cy))
         cv2.circle(canvas, c, max(1, round(r)), _YELLOW, lw, cv2.LINE_AA)
         cv2.circle(canvas, c, lw + 1, _YELLOW, -1, cv2.LINE_AA)
+
+
+def _draw_head_pose(canvas: Image, pose: HeadPose, cam: CameraIntrinsics) -> None:
+    """Точка E и оси головы из неё: X (к левому глазу человека), Y (вверх по лицу), forward."""
+    lw = max(1, round(canvas.shape[1] / 1280))
+    E = pose.eye_center
+    ends = [
+        (E + _AXIS_M * pose.R[:, 0], _RED),
+        (E + _AXIS_M * pose.R[:, 1], _GREEN),
+        (E + _FORWARD_M * pose.forward, _BLUE),
+    ]
+    if E[2] <= 0:
+        return
+    e_px = project(E, cam)
+    e = (round(float(e_px[0])), round(float(e_px[1])))
+    for end, color in ends:
+        if end[2] <= 0.01:
+            continue
+        p = project(end, cam)
+        cv2.line(canvas, e, (round(float(p[0])), round(float(p[1]))), color, lw + 1, cv2.LINE_AA)
+    cv2.circle(canvas, e, lw + 2, _MAGENTA, -1, cv2.LINE_AA)
 
 
 def _font_scale(canvas: Image) -> float:

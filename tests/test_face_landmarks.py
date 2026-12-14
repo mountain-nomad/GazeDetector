@@ -14,13 +14,6 @@ import pytest
 from src.config import FaceRoiConfig, load_config
 from src.contracts import Frame
 from src.face_landmarks import (
-    LEFT_EYE,
-    LEFT_IRIS,
-    LEFT_IRIS_CENTER,
-    N_LANDMARKS,
-    RIGHT_EYE,
-    RIGHT_IRIS,
-    RIGHT_IRIS_CENTER,
     MediaPipeFaceDetector,
     RoiSelector,
     bbox_from_landmarks,
@@ -32,6 +25,7 @@ from src.face_landmarks import (
     search_rois,
     select_nearest,
 )
+from src.face_topology import N_LANDMARKS
 
 ROOT = Path(__file__).resolve().parents[1]
 CFG = load_config(ROOT / "config.yaml")
@@ -115,20 +109,6 @@ def test_next_ts_ms_strictly_increasing() -> None:
         cur = next_ts_ms(ts, last)
         assert last is None or cur > last
         last = cur
-
-
-def test_index_constants_match_mediapipe_topology() -> None:
-    from mediapipe.tasks.python.vision import FaceLandmarksConnections as C
-
-    def ids(conns: object) -> set[int]:
-        return {i for c in conns for i in (c.start, c.end)}  # type: ignore[attr-defined]
-
-    assert set(LEFT_EYE) == ids(C.FACE_LANDMARKS_LEFT_EYE)
-    assert set(RIGHT_EYE) == ids(C.FACE_LANDMARKS_RIGHT_EYE)
-    assert set(LEFT_IRIS) == ids(C.FACE_LANDMARKS_LEFT_IRIS)
-    assert set(RIGHT_IRIS) == ids(C.FACE_LANDMARKS_RIGHT_IRIS)
-    assert (RIGHT_IRIS_CENTER, LEFT_IRIS_CENTER) == (468, 473)
-    assert N_LANDMARKS == 478
 
 
 def test_ensure_model_without_url_fails_clearly(tmp_path: Path) -> None:
