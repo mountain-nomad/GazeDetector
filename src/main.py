@@ -7,7 +7,7 @@
     python -m src.main --no-display             # без окна (проверки); выход по Ctrl+C или концу файла
 
 Этап 1 — каркас: источник → FPS → оверлей → окно. Этап 2 — лицо (MediaPipe) в `run()`.
-Этапы 3–8 добавляют обработку туда же.
+Этап 3 — поза головы и точка E после лица. Этапы 4–8 добавляют обработку туда же.
 `cv2.imshow` / `cv2.waitKey` — только здесь, в главном потоке (требование macOS).
 """
 
@@ -24,8 +24,10 @@ import cv2
 import numpy as np
 
 from src.config import AppConfig, ConfigError, intrinsics_for, load_config, resolve_source
-from src.contracts import CameraIntrinsics, FaceLandmarkDetector, FaceLandmarks
+from src.contracts import CameraIntrinsics, FaceLandmarkDetector, FaceLandmarks, HeadPose, HeadPoseEstimator
 from src.face_landmarks import MediaPipeFaceDetector
+from src.geometry import angle_between_deg, head_angles_deg
+from src.head_pose import PnPHeadPoseEstimator
 from src.overlay import HudInfo, Overlay
 from src.timing import FpsMeter
 from src.video_source import OpenCVVideoSource
@@ -47,6 +49,10 @@ class RunStats:
     face_found: int = 0
     face_ms_total: float = 0.0
     face_ms: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    pose_found: int = 0
+    pose_ms_total: float = 0.0
+    pose_z: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    face_cam_deg: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
 
     @property
     def avg_fps(self) -> float:
@@ -69,6 +75,22 @@ class RunStats:
     def face_ratio(self) -> float:
         return self.face_found / self.frames if self.frames else 0.0
 
+    def add_pose(self, ms: float, pose: HeadPose | None) -> None:
+        self.pose_ms_total += ms
+        if pose is not None:
+            self.pose_found += 1
+            self.pose_z.append(float(pose.eye_center[2]))
+            self.face_cam_deg.append(face_to_camera_deg(pose))
+
+    @property
+    def pose_ms_avg(self) -> float:
+        return self.pose_ms_total / self.face_found if self.face_found else 0.0
+
+
+def face_to_camera_deg(pose: HeadPose) -> float:
+    """Угол между направлением лица и направлением на камеру (−E). Смотрит в камеру → ~0."""
+    return angle_between_deg(pose.forward, -pose.eye_center)
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
@@ -85,6 +107,7 @@ def run(
     cfg: AppConfig,
     source: OpenCVVideoSource,
     face_detector: FaceLandmarkDetector,
+    head_pose: HeadPoseEstimator,
     *,
     display: bool,
 ) -> RunStats:
@@ -96,6 +119,7 @@ def run(
     cam: CameraIntrinsics | None = None
     window_shown = False
     face_ms_ema: float | None = None
+    last_pose: HeadPose | None = None
     t_start = time.monotonic()
     next_status_log = t_start + _STATUS_LOG_EVERY_S
 
@@ -129,9 +153,17 @@ def run(
                 face_ms_ema = (
                     face_ms if face_ms_ema is None else face_ms_ema + _EMA_ALPHA * (face_ms - face_ms_ema)
                 )
+                # Этап 3: поза головы и точка E.
+                pose: HeadPose | None = None
+                if face is not None:
+                    t0 = time.perf_counter()
+                    pose = head_pose.estimate(face, cam)
+                    stats.add_pose((time.perf_counter() - t0) * 1000.0, pose)
+                last_pose = pose
                 if display:
-                    hud = _hud(source, fps_meter, now, _face_lines(face, face_ms_ema, face_detector))
-                    canvas = overlay.render(frame.image, hud, face=face)
+                    lines = (*_face_lines(face, face_ms_ema, face_detector), *_pose_lines(pose, head_pose))
+                    hud = _hud(source, fps_meter, now, lines)
+                    canvas = overlay.render(frame.image, hud, face=face, pose=pose, cam=cam)
             elif source.finished:
                 log.info("source finished")
                 break
@@ -152,12 +184,13 @@ def run(
             elif now >= next_status_log:
                 next_status_log = now + _STATUS_LOG_EVERY_S
                 log.info(
-                    "status: %s, fps=%.1f, frames=%d, face=%.0f%%, face process=%.1f ms",
+                    "status: %s, fps=%.1f, frames=%d, face=%.0f%%, face process=%.1f ms | %s",
                     "connected" if source.is_connected else "RECONNECTING",
                     fps_meter.fps(now),
                     stats.frames,
                     100.0 * stats.face_ratio,
                     face_ms_ema or 0.0,
+                    " | ".join(_pose_lines(last_pose, head_pose)),
                 )
     except KeyboardInterrupt:
         log.info("interrupted")
@@ -191,6 +224,26 @@ def _face_lines(
     return (f"FACE ok   {ms}{roi_s}", f"blink L {face.blink_left:.2f} R {face.blink_right:.2f}{blink}")
 
 
+def _pose_lines(pose: HeadPose | None, estimator: HeadPoseEstimator | None = None) -> tuple[str, ...]:
+    if pose is None:
+        return ("POSE -",)
+    yaw, pitch, roll = head_angles_deg(pose.R)
+    dbg = getattr(estimator, "last_debug", None)
+    parts = ""
+    if dbg is not None:
+
+        def z(v: float | None) -> str:
+            return f"{v:.2f}" if v is not None else "-"
+
+        parts = f"  (iris {z(dbg.z_iris)} ipd {z(dbg.z_ipd)} pnp {z(dbg.z_pnp)})"
+    E = pose.eye_center
+    return (
+        f"Z {E[2]:.2f} m {pose.depth_source}{parts}",
+        f"E ({E[0]:+.2f}, {E[1]:+.2f}, {E[2]:.2f})  face->cam {face_to_camera_deg(pose):4.1f} deg",
+        f"head yaw {yaw:+5.1f} pitch {pitch:+5.1f} roll {roll:+5.1f}",
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -207,11 +260,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error("face detector: %s", e)
         return 2
 
+    head_pose = PnPHeadPoseEstimator(cfg.face, cfg.head_pose)
     source = OpenCVVideoSource(src_cfg)
     log.info("source: %s (type=%s)", source.source_id, src_cfg.type)
     source.start()
     try:
-        stats = run(cfg, source, face_detector, display=not args.no_display)
+        stats = run(cfg, source, face_detector, head_pose, display=not args.no_display)
     finally:
         source.stop()
         face_detector.close()
@@ -233,6 +287,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         stats.face_ms_p95,
         1000.0 / stats.face_ms_avg if stats.face_ms_avg > 0 else 0.0,
     )
+    if stats.pose_z:
+        z = np.array(stats.pose_z)
+        ang = np.array(stats.face_cam_deg)
+        log.info(
+            "pose: found %d/%d faces, estimate avg=%.2f ms; Z median=%.3f m (p5=%.3f p95=%.3f); "
+            "face->cam median=%.1f deg",
+            stats.pose_found,
+            stats.face_found,
+            stats.pose_ms_avg,
+            float(np.median(z)),
+            float(np.percentile(z, 5)),
+            float(np.percentile(z, 95)),
+            float(np.median(ang)),
+        )
     return 0
 
 
