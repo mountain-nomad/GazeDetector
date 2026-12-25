@@ -30,6 +30,7 @@ SourceType = Literal["webcam", "file", "url"]
 SOURCE_TYPES: tuple[str, ...] = ("webcam", "file", "url")
 DEVICES: tuple[str, ...] = ("auto", "cpu", "mps", "cuda")
 DEPTH_METHODS: tuple[str, ...] = ("size_prior", "monocular", "fused")
+GAZE_SMOOTHING_TYPES: tuple[str, ...] = ("one_euro", "none")
 FACE_DEPTH_METHODS: tuple[str, ...] = ("iris", "ipd", "pnp", "fused")
 URL_SCHEMES: tuple[str, ...] = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://", "udp://", "tcp://")
 
@@ -145,9 +146,23 @@ class EyeGainConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class EyeOffsetConfig:
+    """Этап 4: смещение углов глаза, градусы (yaw > 0 — к правому плечу человека, pitch > 0 — вниз)."""
+
+    yaw: float
+    pitch: float
+
+
+@dataclass(frozen=True, slots=True)
 class GazeConfig:
     smoothing: SmoothingConfig
+    """type: 'one_euro' | 'none'."""
     eye_gain: EyeGainConfig
+    eye_offset_deg: EyeOffsetConfig
+    eyeball_radius_m: float
+    eyeball_center_offset_m: tuple[float, float, float]
+    """Центр глазного яблока от середины уголков глаза, система головы, м."""
+    min_eye_width_px: float
     calibration_file: str | None
 
 
@@ -454,7 +469,7 @@ def _parse_head_pose(s: _Section) -> HeadPoseConfig:
 def _parse_gaze(s: _Section) -> GazeConfig:
     sm = s.section("smoothing")
     smoothing = SmoothingConfig(
-        type=sm.str_("type"),
+        type=sm.str_("type", choices=GAZE_SMOOTHING_TYPES),
         min_cutoff=sm.float_("min_cutoff", gt=0.0),
         beta=sm.float_("beta", ge=0.0),
     )
@@ -462,7 +477,26 @@ def _parse_gaze(s: _Section) -> GazeConfig:
     eg = s.section("eye_gain")
     eye_gain = EyeGainConfig(yaw=eg.float_("yaw"), pitch=eg.float_("pitch"))
     eg.warn_unknown()
-    cfg = GazeConfig(smoothing=smoothing, eye_gain=eye_gain, calibration_file=s.opt_str("calibration_file"))
+    eo = s.section("eye_offset_deg")
+    eye_offset = EyeOffsetConfig(
+        yaw=eo.float_("yaw", ge=-45.0, le=45.0), pitch=eo.float_("pitch", ge=-45.0, le=45.0)
+    )
+    eo.warn_unknown()
+    offset = s.raw("eyeball_center_offset_m")
+    if not isinstance(offset, list | tuple) or len(offset) != 3:
+        raise ConfigError(f"gaze.eyeball_center_offset_m: expected [x, y, z], got {offset!r}")
+    ox, oy, oz = (
+        _check_float(v, f"gaze.eyeball_center_offset_m[{i}]", ge=-0.05, le=0.05) for i, v in enumerate(offset)
+    )
+    cfg = GazeConfig(
+        smoothing=smoothing,
+        eye_gain=eye_gain,
+        eye_offset_deg=eye_offset,
+        eyeball_radius_m=s.float_("eyeball_radius_m", gt=0.0, lt=0.05),
+        eyeball_center_offset_m=(ox, oy, oz),
+        min_eye_width_px=s.float_("min_eye_width_px", gt=0.0),
+        calibration_file=s.opt_str("calibration_file"),
+    )
     s.warn_unknown()
     return cfg
 

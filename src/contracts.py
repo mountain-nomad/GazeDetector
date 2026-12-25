@@ -258,9 +258,9 @@ class HeadPoseEstimator(Protocol):
 
 
 class GazeEstimator(Protocol):
-    """Этап 4."""
+    """Этап 4. `cam` — intrinsics кадра (те же, что у позы головы): нужны для обратной проекции радужек."""
 
-    def estimate(self, face: FaceLandmarks, pose: HeadPose) -> GazeObs: ...
+    def estimate(self, face: FaceLandmarks, pose: HeadPose, cam: CameraIntrinsics) -> GazeObs: ...
 
 
 class ObjectDetector(Protocol):

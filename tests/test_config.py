@@ -37,6 +37,10 @@ def test_repo_config_loads() -> None:
     assert all(isinstance(p.prompts, tuple) for p in cfg.objects.prompts)
     assert cfg.robot.offset_m == (0.0, 0.0, 0.0)
     assert cfg.debug.may_save_video is False
+    assert cfg.gaze.smoothing.type == "one_euro"
+    assert cfg.gaze.eyeball_center_offset_m == (0.0, 0.0027, -0.0069)
+    assert (cfg.gaze.eye_offset_deg.yaw, cfg.gaze.eye_offset_deg.pitch) == (0.0, 0.0)
+    assert cfg.gaze.eyeball_radius_m > cfg.face.iris_diameter_m / 2
 
 
 def test_missing_file() -> None:
@@ -98,6 +102,13 @@ def test_calibrated_intrinsics_same_size_and_scaled(raw: dict[str, Any]) -> None
         (lambda r: r["head_pose"].update(max_reproj_rel=0), "head_pose.max_reproj_rel"),
         (lambda r: r["head_pose"]["smoothing"].update(min_cutoff=0), "head_pose.smoothing.min_cutoff"),
         (lambda r: r.pop("head_pose"), "head_pose: missing"),
+        (lambda r: r["gaze"]["smoothing"].update(type="kalman"), "gaze.smoothing.type"),
+        (lambda r: r["gaze"]["eye_offset_deg"].pop("pitch"), "gaze.eye_offset_deg.pitch: missing"),
+        (lambda r: r["gaze"]["eye_offset_deg"].update(yaw=90), "gaze.eye_offset_deg.yaw"),
+        (lambda r: r["gaze"].update(eyeball_radius_m=0), "gaze.eyeball_radius_m"),
+        (lambda r: r["gaze"].update(eyeball_center_offset_m=[0, 0]), "gaze.eyeball_center_offset_m"),
+        (lambda r: r["gaze"].update(eyeball_center_offset_m=[0, 0, 0.5]), r"eyeball_center_offset_m\[2\]"),
+        (lambda r: r["gaze"].update(min_eye_width_px=0), "gaze.min_eye_width_px"),
     ],
 )
 def test_invalid_config(raw: dict[str, Any], mutate: Any, match: str) -> None:

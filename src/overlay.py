@@ -1,5 +1,6 @@
 """Визуализация (FR-7). Этап 1: HUD с FPS и статусом источника. Этап 2: точки век и радужек, bbox лица.
 Этап 3: точка E и оси головы (X — красная, Y — зелёная, forward — синяя).
+Этап 4: стрелка взгляда G из E (циан; серый при моргании / confidence 0) и тонкие стрелки каждого глаза.
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
@@ -11,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -18,7 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from src.config import OutputConfig
-from src.contracts import CameraIntrinsics, FaceLandmarks, HeadPose
+from src.contracts import CameraIntrinsics, FaceLandmarks, GazeObs, HeadPose, Vec3
 from src.face_topology import (
     LEFT_EYE,
     LEFT_IRIS,
@@ -39,10 +41,15 @@ _YELLOW = (0, 220, 255)
 _GREY = (160, 160, 160)
 _BLUE = (255, 120, 0)
 _MAGENTA = (255, 0, 255)
+_CYAN = (255, 255, 0)
 _AXIS_M = 0.06
 """Длина осей X/Y головы на оверлее, м."""
 _FORWARD_M = 0.15
 """Длина луча forward, м."""
+_GAZE_ARROW = 0.35
+"""Длина стрелки взгляда G при взгляде поперёк оси камеры, доля ширины кадра."""
+_EYE_ARROW = 0.12
+"""То же для стрелок отдельных глаз."""
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -72,18 +79,21 @@ class Overlay:
         face: FaceLandmarks | None = None,
         pose: HeadPose | None = None,
         cam: CameraIntrinsics | None = None,
+        gaze: GazeObs | None = None,
+        eye_rays: Sequence[tuple[Vec3, Vec3]] = (),
     ) -> Image:
         """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала.
 
-        `face` — точки лица этого кадра (этап 2), `pose` — поза головы (этап 3, рисуется при заданной `cam`);
-        всё рисуется в координатах исходного кадра до зеркалирования.
+        `face` — точки лица этого кадра (этап 2), `pose` — поза головы (этап 3), `gaze` — взгляд (этап 4),
+        `eye_rays` — (начало, направление) лучей отдельных глаз для отладки; 3D рисуется при заданной `cam`.
+        Всё рисуется в координатах исходного кадра до зеркалирования.
         """
         if image is None:
             canvas = self._placeholder(fallback_size)
         else:
             canvas = image.copy()
             if self._enabled:
-                self._draw_scene(canvas, face, pose, cam)
+                self._draw_scene(canvas, face, pose, cam, gaze, eye_rays)
             if self._mirror:
                 canvas = cv2.flip(canvas, 1)
         if self._enabled or image is None:
@@ -98,12 +108,16 @@ class Overlay:
         face: FaceLandmarks | None,
         pose: HeadPose | None = None,
         cam: CameraIntrinsics | None = None,
+        gaze: GazeObs | None = None,
+        eye_rays: Sequence[tuple[Vec3, Vec3]] = (),
     ) -> None:
-        """Геометрия в координатах исходного (незеркального) кадра. Этап 2: лицо. Этап 3: поза головы."""
+        """Геометрия в координатах исходного (незеркального) кадра. Этапы 2–4: лицо, поза головы, взгляд."""
         if face is not None:
             _draw_face(canvas, face)
         if pose is not None and cam is not None:
             _draw_head_pose(canvas, pose, cam)
+        if gaze is not None and cam is not None:
+            _draw_gaze(canvas, gaze, eye_rays, cam)
 
     def _draw_hud(self, canvas: Image, hud: HudInfo) -> None:
         scale = _font_scale(canvas)
@@ -170,6 +184,40 @@ def _draw_head_pose(canvas: Image, pose: HeadPose, cam: CameraIntrinsics) -> Non
         p = project(end, cam)
         cv2.line(canvas, e, (round(float(p[0])), round(float(p[1]))), color, lw + 1, cv2.LINE_AA)
     cv2.circle(canvas, e, lw + 2, _MAGENTA, -1, cv2.LINE_AA)
+
+
+def _draw_arrow(
+    canvas: Image,
+    origin: Vec3,
+    direction: Vec3,
+    length_px: float,
+    cam: CameraIntrinsics,
+    color: tuple[int, int, int],
+    lw: int,
+) -> None:
+    """Стрелка из проекции `origin` по (dx, dy) направления, длина `length_px·hypot(dx, dy)`.
+
+    Перспективная проекция луча, идущего в камеру, вырождается в точку; стрелка по x, y-компонентам (как в
+    демо MPIIGaze) читается всегда: взгляд в камеру — короткая, в сторону — длинная.
+    """
+    if origin[2] <= 0:
+        return
+    o = project(origin, cam)
+    a = (round(float(o[0])), round(float(o[1])))
+    b = (round(float(o[0] + length_px * direction[0])), round(float(o[1] + length_px * direction[1])))
+    cv2.arrowedLine(canvas, a, b, color, lw, cv2.LINE_AA, tipLength=0.15)
+
+
+def _draw_gaze(
+    canvas: Image, gaze: GazeObs, eye_rays: Sequence[tuple[Vec3, Vec3]], cam: CameraIntrinsics
+) -> None:
+    """Стрелка взгляда G из E и тонкие стрелки глаз (из центров радужек)."""
+    lw = max(1, round(canvas.shape[1] / 1280))
+    w = canvas.shape[1]
+    for origin, direction in eye_rays:
+        _draw_arrow(canvas, origin, direction, _EYE_ARROW * w, cam, _YELLOW, lw)
+    color = _GREY if gaze.is_blink or gaze.confidence <= 0 else _CYAN
+    _draw_arrow(canvas, gaze.E, gaze.G, _GAZE_ARROW * w, cam, color, lw + 2)
 
 
 def _font_scale(canvas: Image) -> float:

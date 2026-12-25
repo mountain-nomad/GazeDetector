@@ -112,9 +112,9 @@ def test_canonical_points_match_model_bundle() -> None:
         np.testing.assert_allclose(p, mesh_cm[i] / 100.0, atol=1e-6, err_msg=f"landmark {i}")
 
 
-def test_geometry_and_head_pose_do_not_import_mediapipe() -> None:
+def test_geometry_head_pose_gaze_do_not_import_mediapipe() -> None:
     code = (
-        "import sys; import src.face_topology, src.geometry, src.head_pose, src.filters; "
+        "import sys; import src.face_topology, src.geometry, src.head_pose, src.filters, src.gaze_estimator; "
         "bad = [m for m in sys.modules if m.split('.')[0] == 'mediapipe']; "
         "assert not bad, bad"
     )

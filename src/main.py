@@ -7,7 +7,8 @@
     python -m src.main --no-display             # без окна (проверки); выход по Ctrl+C или концу файла
 
 Этап 1 — каркас: источник → FPS → оверлей → окно. Этап 2 — лицо (MediaPipe) в `run()`.
-Этап 3 — поза головы и точка E после лица. Этапы 4–8 добавляют обработку туда же.
+Этап 3 — поза головы и точка E после лица. Этап 4 — взгляд G после позы. Этапы 5–8 добавляют обработку
+туда же.
 `cv2.imshow` / `cv2.waitKey` — только здесь, в главном потоке (требование macOS).
 """
 
@@ -24,8 +25,22 @@ import cv2
 import numpy as np
 
 from src.config import AppConfig, ConfigError, intrinsics_for, load_config, resolve_source
-from src.contracts import CameraIntrinsics, FaceLandmarkDetector, FaceLandmarks, HeadPose, HeadPoseEstimator
+from src.contracts import (
+    CameraIntrinsics,
+    FaceLandmarkDetector,
+    FaceLandmarks,
+    GazeObs,
+    HeadPose,
+    HeadPoseEstimator,
+    Vec3,
+)
 from src.face_landmarks import MediaPipeFaceDetector
+from src.gaze_estimator import (
+    GazeCalibration,
+    GeometricGazeEstimator,
+    load_gaze_calibration,
+    signed_gaze_error_deg,
+)
 from src.geometry import angle_between_deg, head_angles_deg
 from src.head_pose import PnPHeadPoseEstimator
 from src.overlay import HudInfo, Overlay
@@ -53,6 +68,15 @@ class RunStats:
     pose_ms_total: float = 0.0
     pose_z: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
     face_cam_deg: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    gaze_n: int = 0
+    gaze_ms_total: float = 0.0
+    gaze_blinks: int = 0
+    gaze_cam_deg: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    """angle(G, −C) по кадрам без моргания."""
+    gaze_err_yaw: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    """Ошибка на робота по yaw со знаком (> 0 — G правее робота по плечу человека), кадры без моргания."""
+    gaze_err_pitch: deque[float] = field(default_factory=lambda: deque(maxlen=_FACE_MS_KEEP))
+    """Ошибка на робота по pitch со знаком (> 0 — G ниже робота), кадры без моргания."""
 
     @property
     def avg_fps(self) -> float:
@@ -86,10 +110,35 @@ class RunStats:
     def pose_ms_avg(self) -> float:
         return self.pose_ms_total / self.face_found if self.face_found else 0.0
 
+    def add_gaze(self, ms: float, gaze: GazeObs, robot: Vec3) -> None:
+        self.gaze_n += 1
+        self.gaze_ms_total += ms
+        if gaze.is_blink:
+            self.gaze_blinks += 1
+        else:
+            self.gaze_cam_deg.append(gaze_to_robot_deg(gaze, robot))
+            err_yaw, err_pitch = gaze_error_to_robot_deg(gaze, robot)
+            self.gaze_err_yaw.append(err_yaw)
+            self.gaze_err_pitch.append(err_pitch)
+
+    @property
+    def gaze_ms_avg(self) -> float:
+        return self.gaze_ms_total / self.gaze_n if self.gaze_n else 0.0
+
 
 def face_to_camera_deg(pose: HeadPose) -> float:
     """Угол между направлением лица и направлением на камеру (−E). Смотрит в камеру → ~0."""
     return angle_between_deg(pose.forward, -pose.eye_center)
+
+
+def gaze_to_robot_deg(gaze: GazeObs, robot: Vec3) -> float:
+    """angle(G, −C), C = E − T_robot: смотрит на робота (камеру при offset 0) → ~0."""
+    return angle_between_deg(gaze.G, robot - gaze.E)
+
+
+def gaze_error_to_robot_deg(gaze: GazeObs, robot: Vec3) -> tuple[float, float]:
+    """Ошибка (yaw, pitch) G относительно −C со знаком: yaw > 0 — к правому плечу, pitch > 0 — ниже."""
+    return signed_gaze_error_deg(gaze.G, robot - gaze.E)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -108,6 +157,7 @@ def run(
     source: OpenCVVideoSource,
     face_detector: FaceLandmarkDetector,
     head_pose: HeadPoseEstimator,
+    gaze_estimator: GeometricGazeEstimator,
     *,
     display: bool,
 ) -> RunStats:
@@ -120,6 +170,8 @@ def run(
     window_shown = False
     face_ms_ema: float | None = None
     last_pose: HeadPose | None = None
+    last_gaze: GazeObs | None = None
+    robot = np.array(cfg.robot.offset_m, dtype=np.float64)
     t_start = time.monotonic()
     next_status_log = t_start + _STATUS_LOG_EVERY_S
 
@@ -160,10 +212,25 @@ def run(
                     pose = head_pose.estimate(face, cam)
                     stats.add_pose((time.perf_counter() - t0) * 1000.0, pose)
                 last_pose = pose
+                # Этап 4: взгляд G (intrinsics кадра передаются явно — протокол их не содержит).
+                gaze: GazeObs | None = None
+                if face is not None and pose is not None:
+                    t0 = time.perf_counter()
+                    gaze = gaze_estimator.estimate(face, pose, cam=cam)
+                    stats.add_gaze((time.perf_counter() - t0) * 1000.0, gaze, robot)
+                last_gaze = gaze
                 if display:
-                    lines = (*_face_lines(face, face_ms_ema, face_detector), *_pose_lines(pose, head_pose))
+                    lines = (
+                        *_face_lines(face, face_ms_ema, face_detector),
+                        *_pose_lines(pose, head_pose),
+                        *_gaze_lines(gaze, robot, gaze_estimator),
+                    )
                     hud = _hud(source, fps_meter, now, lines)
-                    canvas = overlay.render(frame.image, hud, face=face, pose=pose, cam=cam)
+                    dbg = gaze_estimator.last_debug if gaze is not None else None
+                    eye_rays = tuple((e.iris_3d, e.dir_cam) for e in dbg.eyes) if dbg is not None else ()
+                    canvas = overlay.render(
+                        frame.image, hud, face=face, pose=pose, cam=cam, gaze=gaze, eye_rays=eye_rays
+                    )
             elif source.finished:
                 log.info("source finished")
                 break
@@ -190,7 +257,7 @@ def run(
                     stats.frames,
                     100.0 * stats.face_ratio,
                     face_ms_ema or 0.0,
-                    " | ".join(_pose_lines(last_pose, head_pose)),
+                    " | ".join((*_pose_lines(last_pose, head_pose), *_gaze_lines(last_gaze, robot))),
                 )
     except KeyboardInterrupt:
         log.info("interrupted")
@@ -244,6 +311,44 @@ def _pose_lines(pose: HeadPose | None, estimator: HeadPoseEstimator | None = Non
     )
 
 
+def _gaze_lines(
+    gaze: GazeObs | None, robot: Vec3, estimator: GeometricGazeEstimator | None = None
+) -> tuple[str, ...]:
+    if gaze is None:
+        return ("GAZE -",)
+    blink = "  BLINK (held)" if gaze.is_blink else ""
+    dbg = estimator.last_debug if estimator is not None else None
+    eyes = ""
+    if dbg is not None and dbg.eyes:
+        eyes = (
+            "  ("
+            + " ".join(f"{e.name[0].upper()} {e.yaw_deg:+.0f}/{e.pitch_deg:+.0f}" for e in dbg.eyes)
+            + ")"
+        )
+    return (
+        f"eye yaw {gaze.eye_yaw_deg:+5.1f} pitch {gaze.eye_pitch_deg:+5.1f}{eyes}",
+        f"gaze->robot {gaze_to_robot_deg(gaze, robot):4.1f} deg  "
+        "err yaw {:+5.1f} pitch {:+5.1f}  conf {:.2f}{}".format(
+            *gaze_error_to_robot_deg(gaze, robot), gaze.confidence, blink
+        ),
+    )
+
+
+def _make_gaze_estimator(cfg: AppConfig) -> GeometricGazeEstimator:
+    calibration = GazeCalibration.from_config(cfg.gaze)
+    if cfg.gaze.calibration_file is not None:
+        calibration = load_gaze_calibration(cfg.gaze.calibration_file, calibration)
+    est = GeometricGazeEstimator(
+        cfg.gaze, cfg.face, reset_after_s=cfg.head_pose.reset_after_s, calibration=calibration
+    )
+    log.info(
+        "gaze: eyeball center offset (head frame) %s m from %s",
+        tuple(round(v, 4) for v in est.eyeball_center_offset_m),
+        "calibration file" if calibration.eyeball_center_offset_m is not None else "config",
+    )
+    return est
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -261,11 +366,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     head_pose = PnPHeadPoseEstimator(cfg.face, cfg.head_pose)
+    try:
+        gaze_estimator = _make_gaze_estimator(cfg)
+    except ValueError as e:
+        log.error("gaze estimator: %s", e)
+        face_detector.close()
+        return 2
     source = OpenCVVideoSource(src_cfg)
     log.info("source: %s (type=%s)", source.source_id, src_cfg.type)
     source.start()
     try:
-        stats = run(cfg, source, face_detector, head_pose, display=not args.no_display)
+        stats = run(cfg, source, face_detector, head_pose, gaze_estimator, display=not args.no_display)
     finally:
         source.stop()
         face_detector.close()
@@ -300,6 +411,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             float(np.percentile(z, 5)),
             float(np.percentile(z, 95)),
             float(np.median(ang)),
+        )
+    if stats.gaze_n:
+        g = np.array(stats.gaze_cam_deg) if stats.gaze_cam_deg else np.array([np.nan])
+        ey = np.array(stats.gaze_err_yaw) if stats.gaze_err_yaw else np.array([np.nan])
+        ep = np.array(stats.gaze_err_pitch) if stats.gaze_err_pitch else np.array([np.nan])
+        log.info(
+            "gaze: %d frames, estimate avg=%.2f ms, blink %.0f%%; gaze->robot median=%.1f deg "
+            "(p25=%.1f p75=%.1f p95=%.1f); err yaw median=%+.1f (p25=%+.1f p75=%+.1f), "
+            "err pitch median=%+.1f (p25=%+.1f p75=%+.1f) deg [yaw>0: right shoulder, pitch>0: below]",
+            stats.gaze_n,
+            stats.gaze_ms_avg,
+            100.0 * stats.gaze_blinks / stats.gaze_n,
+            float(np.median(g)),
+            float(np.percentile(g, 25)),
+            float(np.percentile(g, 75)),
+            float(np.percentile(g, 95)),
+            float(np.median(ey)),
+            float(np.percentile(ey, 25)),
+            float(np.percentile(ey, 75)),
+            float(np.median(ep)),
+            float(np.percentile(ep, 25)),
+            float(np.percentile(ep, 75)),
         )
     return 0
 

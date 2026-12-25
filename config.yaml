@@ -56,14 +56,25 @@ head_pose:                # этап 3: поза головы (solvePnP по к�
     beta: 1.0
 
 gaze:
-  smoothing:
+  smoothing:              # этап 4: One Euro по вектору G; type: one_euro | none (none — без сглаживания)
     type: one_euro
     min_cutoff: 1.0
     beta: 0.05
   eye_gain:               # перевод смещения радужки в угол глаза; уточняется калибровкой
     yaw: 1.0
     pitch: 1.0
-  calibration_file: null  # per-user калибровка взгляда (этап 9)
+  eye_offset_deg:         # этап 4: смещение углов глаза (yaw > 0 — к правому плечу, pitch > 0 — вниз); калибровка
+    yaw: 0.0
+    pitch: 0.0
+  eyeball_radius_m: 0.012 # этап 4: радиус глазного яблока; центр радужки на сфере sqrt(R² − (iris/2)²) ≈ 10.5 мм
+  # этап 4: центр глаза от середины уголков, система головы (X — к левому глазу, Y — вверх, Z — из лица), м.
+  # Живая проверка (Z 0.44–0.49 м, взгляд в камеру): при [0, 0, -0.005] ошибка ~14° вверх + перелёт yaw
+  # ~5° при повороте головы ±30° → центр поднят на 2.7 мм и углублён на 1.9 мм (r_i ≈ 10.5 мм).
+  # Y индивидуален: переопределяется в calibration_file (eyeball_center_offset_m: [x, y, z]).
+  eyeball_center_offset_m: [0.0, 0.0027, -0.0069]
+  min_eye_width_px: 8.0   # этап 4: глаз уже (между уголками, px) — для взгляда не используется
+  calibration_file: null  # per-user калибровка взгляда (этап 9); YAML: yaw_gain, pitch_gain, yaw_offset_deg,
+                          # pitch_offset_deg, eyeball_center_offset_m
 
 objects:
   detector:
