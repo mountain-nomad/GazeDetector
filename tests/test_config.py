@@ -41,6 +41,10 @@ def test_repo_config_loads() -> None:
     assert cfg.gaze.eyeball_center_offset_m == (0.0, 0.0027, -0.0069)
     assert (cfg.gaze.eye_offset_deg.yaw, cfg.gaze.eye_offset_deg.pitch) == (0.0, 0.0)
     assert cfg.gaze.eyeball_radius_m > cfg.face.iris_diameter_m / 2
+    assert cfg.objects.detector.model.startswith("models/")
+    assert cfg.objects.detector.background_prompts == ("person", "hand")
+    assert cfg.objects.tracker.low_conf <= cfg.objects.detector.conf
+    assert cfg.objects.tracker.hold_s <= cfg.objects.tracker.lost_buffer_s
 
 
 def test_missing_file() -> None:
@@ -109,6 +113,17 @@ def test_calibrated_intrinsics_same_size_and_scaled(raw: dict[str, Any]) -> None
         (lambda r: r["gaze"].update(eyeball_center_offset_m=[0, 0]), "gaze.eyeball_center_offset_m"),
         (lambda r: r["gaze"].update(eyeball_center_offset_m=[0, 0, 0.5]), r"eyeball_center_offset_m\[2\]"),
         (lambda r: r["gaze"].update(min_eye_width_px=0), "gaze.min_eye_width_px"),
+        (lambda r: r["objects"]["tracker"].update(type="sort"), "objects.tracker.type"),
+        (lambda r: r["objects"]["tracker"].update(low_conf=0.5), "low_conf: must be <="),
+        (lambda r: r["objects"]["tracker"].update(hold_s=5.0), "hold_s: must be <="),
+        (lambda r: r["objects"]["tracker"].update(min_hits=0), "objects.tracker.min_hits"),
+        (lambda r: r["objects"]["tracker"].pop("lost_buffer_s"), "lost_buffer_s: missing"),
+        (lambda r: r["objects"]["detector"].pop("background_prompts"), "background_prompts: missing"),
+        (lambda r: r["objects"]["detector"].update(background_prompts=["person", ""]), "background_prompts"),
+        (lambda r: r["objects"]["detector"].update(agnostic_nms="yes"), "agnostic_nms"),
+        (lambda r: r["objects"]["detector"].update(threads=-1), "objects.detector.threads"),
+        (lambda r: r["objects"]["detector"].update(background_prompts=["Ball"]), "prompt 'Ball' is used by"),
+        (lambda r: r["objects"]["prompts"][1].update(prompts=["toy", "fork"]), "prompt 'fork' is used by"),
     ],
 )
 def test_invalid_config(raw: dict[str, Any], mutate: Any, match: str) -> None:
@@ -149,3 +164,10 @@ def test_resolve_source(
 def test_resolve_source_none_keeps_config(raw: dict[str, Any]) -> None:
     cfg = parse_config(raw)
     assert resolve_source(cfg.source, None) is cfg.source
+
+
+def test_new_object_only_via_config(raw: dict[str, Any]) -> None:
+    raw["objects"]["prompts"].append({"label": "cup", "prompts": ["cup", "mug"], "typical_size_m": 0.1})
+    cfg = parse_config(raw)
+    assert cfg.objects.prompts[-1].label == "cup"
+    assert cfg.objects.prompts[-1].prompts == ("cup", "mug")

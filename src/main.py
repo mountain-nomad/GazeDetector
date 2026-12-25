@@ -5,10 +5,12 @@
     python -m src.main --source video.mp4       # файл
     python -m src.main --source rtsp://host/x   # поток
     python -m src.main --no-display             # без окна (проверки); выход по Ctrl+C или концу файла
+    python -m src.main --no-objects             # без детектора объектов (замер FPS лица без него)
 
 Этап 1 — каркас: источник → FPS → оверлей → окно. Этап 2 — лицо (MediaPipe) в `run()`.
-Этап 3 — поза головы и точка E после лица. Этап 4 — взгляд G после позы. Этапы 5–8 добавляют обработку
-туда же.
+Этап 3 — поза головы и точка E после лица. Этап 4 — взгляд G после позы. Этап 5 — объекты в своём потоке
+(`ObjectPipeline`): главный цикл отдаёт ему кадр с боксом лица и читает последний снапшот, не ожидая
+детектор. Этапы 6–8 добавляют обработку туда же.
 `cv2.imshow` / `cv2.waitKey` — только здесь, в главном потоке (требование macOS).
 """
 
@@ -32,6 +34,7 @@ from src.contracts import (
     GazeObs,
     HeadPose,
     HeadPoseEstimator,
+    ObjectsSnapshot,
     Vec3,
 )
 from src.face_landmarks import MediaPipeFaceDetector
@@ -43,6 +46,8 @@ from src.gaze_estimator import (
 )
 from src.geometry import angle_between_deg, head_angles_deg
 from src.head_pose import PnPHeadPoseEstimator
+from src.object_pipeline import ObjectPipeline
+from src.object_tracker import ByteTracker
 from src.overlay import HudInfo, Overlay
 from src.timing import FpsMeter
 from src.video_source import OpenCVVideoSource
@@ -148,6 +153,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--source", help="webcam index, video file path or stream URL (overrides config source)")
     p.add_argument("--config", default="config.yaml", help="path to config.yaml (default: %(default)s)")
     p.add_argument("--no-display", action="store_true", help="run without a window")
+    p.add_argument("--no-objects", action="store_true", help="disable object detection (face FPS baseline)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p.parse_args(argv)
 
@@ -160,6 +166,7 @@ def run(
     gaze_estimator: GeometricGazeEstimator,
     *,
     display: bool,
+    objects: ObjectPipeline | None = None,
 ) -> RunStats:
     """Главный цикл. Возвращает статистику; источник должен быть запущен."""
     overlay = Overlay(cfg.output)
@@ -202,6 +209,9 @@ def run(
                 face = face_detector.process(frame)
                 face_ms = (time.perf_counter() - t0) * 1000.0
                 stats.add_face(face_ms, face is not None)
+                # Этап 5: кадр и бокс лица — потоку объектов (не блокирует); снапшот — последний готовый.
+                if objects is not None:
+                    objects.submit(frame, face.bbox_px if face is not None else None)
                 face_ms_ema = (
                     face_ms if face_ms_ema is None else face_ms_ema + _EMA_ALPHA * (face_ms - face_ms_ema)
                 )
@@ -220,16 +230,27 @@ def run(
                     stats.add_gaze((time.perf_counter() - t0) * 1000.0, gaze, robot)
                 last_gaze = gaze
                 if display:
+                    snap = objects.latest() if objects is not None else None
+                    stale = snap is not None and frame.ts - snap.ts > cfg.objects.stale_after_s
                     lines = (
                         *_face_lines(face, face_ms_ema, face_detector),
                         *_pose_lines(pose, head_pose),
                         *_gaze_lines(gaze, robot, gaze_estimator),
+                        *_object_lines(objects, snap, frame.ts, now),
                     )
                     hud = _hud(source, fps_meter, now, lines)
                     dbg = gaze_estimator.last_debug if gaze is not None else None
                     eye_rays = tuple((e.iris_3d, e.dir_cam) for e in dbg.eyes) if dbg is not None else ()
                     canvas = overlay.render(
-                        frame.image, hud, face=face, pose=pose, cam=cam, gaze=gaze, eye_rays=eye_rays
+                        frame.image,
+                        hud,
+                        face=face,
+                        pose=pose,
+                        cam=cam,
+                        gaze=gaze,
+                        eye_rays=eye_rays,
+                        objects=snap.objects if snap is not None else (),
+                        objects_stale=stale,
                     )
             elif source.finished:
                 log.info("source finished")
@@ -257,7 +278,13 @@ def run(
                     stats.frames,
                     100.0 * stats.face_ratio,
                     face_ms_ema or 0.0,
-                    " | ".join((*_pose_lines(last_pose, head_pose), *_gaze_lines(last_gaze, robot))),
+                    " | ".join(
+                        (
+                            *_pose_lines(last_pose, head_pose),
+                            *_gaze_lines(last_gaze, robot),
+                            *_object_lines(objects, objects.latest() if objects else None, None, now),
+                        )
+                    ),
                 )
     except KeyboardInterrupt:
         log.info("interrupted")
@@ -334,6 +361,30 @@ def _gaze_lines(
     )
 
 
+def _object_lines(
+    objects: ObjectPipeline | None, snap: ObjectsSnapshot | None, frame_ts: float | None, now: float
+) -> tuple[str, ...]:
+    """HUD/статус объектов: частота, время детектора, число объектов, возраст снапшота, устройство."""
+    if objects is None:
+        return ()
+    device = getattr(objects.detector, "device", "?")
+    head = f"OBJ {objects.rate_hz(now):4.1f} Hz  det {objects.last_detect_ms:5.1f} ms  dev {device}"
+    if snap is None:
+        return (f"{head}  (waiting)",)
+    age = f"  age {frame_ts - snap.ts:.2f} s" if frame_ts is not None else ""
+    names = " ".join(f"{o.label}#{o.track_id}" for o in snap.objects)
+    return (f"{head}  n={len(snap.objects)}{age}", f"objects: {names}" if names else "objects: -")
+
+
+def _make_objects(cfg: AppConfig) -> ObjectPipeline:
+    """Детектор (YOLO-World, ленивый импорт ultralytics) + ByteTrack + поток."""
+    from src.object_detector import YoloWorldDetector
+
+    detector = YoloWorldDetector(cfg.objects)
+    tracker = ByteTracker(cfg.objects.tracker, high_conf=cfg.objects.detector.conf)
+    return ObjectPipeline(detector, tracker, cfg.objects)
+
+
 def _make_gaze_estimator(cfg: AppConfig) -> GeometricGazeEstimator:
     calibration = GazeCalibration.from_config(cfg.gaze)
     if cfg.gaze.calibration_file is not None:
@@ -372,12 +423,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error("gaze estimator: %s", e)
         face_detector.close()
         return 2
+    objects: ObjectPipeline | None = None
+    if not args.no_objects:
+        try:
+            objects = _make_objects(cfg)
+        except Exception as e:  # ImportError (нет ultralytics), сбой загрузки модели и т.п.
+            log.error("object detector: %s: %s (run with --no-objects to skip)", type(e).__name__, e)
+            face_detector.close()
+            return 2
     source = OpenCVVideoSource(src_cfg)
     log.info("source: %s (type=%s)", source.source_id, src_cfg.type)
     source.start()
+    if objects is not None:
+        objects.start()
     try:
-        stats = run(cfg, source, face_detector, head_pose, gaze_estimator, display=not args.no_display)
+        stats = run(
+            cfg,
+            source,
+            face_detector,
+            head_pose,
+            gaze_estimator,
+            display=not args.no_display,
+            objects=objects,
+        )
     finally:
+        if objects is not None:
+            objects.stop()
         source.stop()
         face_detector.close()
     log.info(
@@ -434,7 +505,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             float(np.percentile(ep, 25)),
             float(np.percentile(ep, 75)),
         )
+    if objects is not None:
+        _log_objects_summary(objects)
     return 0
+
+
+def _log_objects_summary(objects: ObjectPipeline) -> None:
+    avg_ms, p95_ms = objects.detect_ms_stats()
+    tracker = objects.tracker
+    longest = getattr(tracker, "longest_track_s", 0.0)
+    log.info(
+        "objects: %d runs, avg %.1f Hz, detect avg=%.1f ms p95=%.1f ms, errors=%d; tracks created=%d, "
+        "longest track %.1f s (%s)",
+        objects.runs,
+        objects.avg_rate_hz,
+        avg_ms,
+        p95_ms,
+        objects.errors,
+        getattr(tracker, "tracks_created", 0),
+        longest,
+        getattr(tracker, "longest_track_desc", "") or "-",
+    )
 
 
 if __name__ == "__main__":

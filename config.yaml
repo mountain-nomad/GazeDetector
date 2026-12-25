@@ -78,13 +78,21 @@ gaze:
 
 objects:
   detector:
-    model: yolov8s-worldv2.pt
-    conf: 0.25
+    model: models/yolov8s-worldv2.pt   # этап 5: веса в models/ (ultralytics скачает по этому пути)
+    conf: 0.25            # порог «high» ByteTrack: детекции не ниже создают треки
     imgsz: 640
     rate_hz: 5
-    device: auto          # auto | cpu | mps | cuda
-  tracker:
+    device: auto          # auto | cpu | mps | cuda; mps с ошибкой → cpu с warning
+    agnostic_nms: true    # этап 5: NMS без учёта класса — фон (person/hand) перебивает ложный «toy» на том же месте
+    background_prompts: ["person", "hand"]   # этап 5: детектор видит, наружу не отдаёт
+    threads: 4            # этап 5: torch.set_num_threads (делит CPU с MediaPipe); 0 = по умолчанию torch
+  tracker:                # этап 5: свой ByteTrack; все времена в секундах по Frame.ts, не в кадрах
     type: bytetrack
+    low_conf: 0.1         # вторая стадия: детекции [low_conf, conf) только продлевают треки
+    match_iou: 0.3        # минимальный IoU трек ↔ детекция
+    lost_buffer_s: 2.0    # потерянный трек хранится столько секунд и возвращается с тем же ID
+    min_hits: 2           # попаданий до подтверждения трека (ID выдаётся при подтверждении)
+    hold_s: 0.6           # потерянный трек ещё столько секунд отдаётся наружу с последним боксом
   ignore_face_overlap_iou: 0.3   # отбрасывать боксы, перекрывающие лицо
   stale_after_s: 1.0             # снапшот объектов старше — не использовать в решении
   # Открытый словарь: новый объект = новая запись. label — имя в выводе (BALL), prompts — тексты для детектора.
