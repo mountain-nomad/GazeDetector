@@ -32,6 +32,7 @@ DEVICES: tuple[str, ...] = ("auto", "cpu", "mps", "cuda")
 DEPTH_METHODS: tuple[str, ...] = ("size_prior", "monocular", "fused")
 GAZE_SMOOTHING_TYPES: tuple[str, ...] = ("one_euro", "none")
 FACE_DEPTH_METHODS: tuple[str, ...] = ("iris", "ipd", "pnp", "fused")
+TRACKER_TYPES: tuple[str, ...] = ("bytetrack",)
 URL_SCHEMES: tuple[str, ...] = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://", "udp://", "tcp://")
 
 
@@ -169,15 +170,35 @@ class GazeConfig:
 @dataclass(frozen=True, slots=True)
 class DetectorConfig:
     model: str
+    """Путь к весам YOLO-World (models/...); известный asset ultralytics скачивает сам по этому пути."""
     conf: float
+    """Порог «high» ByteTrack: детекции не ниже создают треки."""
     imgsz: int
     rate_hz: float
     device: str
+    agnostic_nms: bool
+    """Этап 5: NMS без учёта класса — фоновый класс перебивает ложный объект на том же месте."""
+    background_prompts: tuple[str, ...]
+    """Этап 5: фоновые промпты (person, hand): детектор их видит, наружу не отдаёт."""
+    threads: int
+    """Этап 5: torch.set_num_threads; 0 — по умолчанию torch."""
 
 
 @dataclass(frozen=True, slots=True)
 class TrackerConfig:
+    """Этап 5: ByteTrack; все времена в секундах (по Frame.ts), не в кадрах."""
+
     type: str
+    low_conf: float
+    """Нижний порог детекций второй стадии ByteTrack (продлевают треки, новых не создают)."""
+    match_iou: float
+    """Минимальный IoU для сопоставления трека и детекции."""
+    lost_buffer_s: float
+    """Потерянный трек хранится столько секунд и может вернуться с тем же ID."""
+    min_hits: int
+    """Попаданий до подтверждения трека (ID выдаётся при подтверждении)."""
+    hold_s: float
+    """Потерянный трек ещё столько секунд отдаётся наружу с последним боксом."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,11 +563,27 @@ def _parse_objects(s: _Section) -> ObjectsConfig:
         imgsz=d.int_("imgsz", ge=32),
         rate_hz=d.float_("rate_hz", gt=0.0),
         device=d.str_("device", choices=DEVICES),
+        agnostic_nms=d.bool_("agnostic_nms"),
+        background_prompts=_parse_str_list(
+            d.raw("background_prompts"), "objects.detector.background_prompts"
+        ),
+        threads=d.int_("threads", ge=0),
     )
     d.warn_unknown()
     t = s.section("tracker")
-    tracker = TrackerConfig(type=t.str_("type"))
+    tracker = TrackerConfig(
+        type=t.str_("type", choices=TRACKER_TYPES),
+        low_conf=t.float_("low_conf", ge=0.0, le=1.0),
+        match_iou=t.float_("match_iou", gt=0.0, le=1.0),
+        lost_buffer_s=t.float_("lost_buffer_s", gt=0.0),
+        min_hits=t.int_("min_hits", ge=1),
+        hold_s=t.float_("hold_s", ge=0.0),
+    )
     t.warn_unknown()
+    if tracker.low_conf > detector.conf:
+        raise ConfigError("objects.tracker.low_conf: must be <= objects.detector.conf")
+    if tracker.hold_s > tracker.lost_buffer_s:
+        raise ConfigError("objects.tracker.hold_s: must be <= lost_buffer_s")
     cfg = ObjectsConfig(
         detector=detector,
         tracker=tracker,
@@ -554,8 +591,33 @@ def _parse_objects(s: _Section) -> ObjectsConfig:
         stale_after_s=s.float_("stale_after_s", gt=0.0),
         prompts=_parse_prompts(s.raw("prompts")),
     )
+    _check_unique_prompts(cfg)
     s.warn_unknown()
     return cfg
+
+
+def _parse_str_list(value: Any, path: str) -> tuple[str, ...]:
+    """Список непустых строк (может быть пустым)."""
+    if not isinstance(value, list):
+        raise ConfigError(f"{path}: expected a list of strings, got {value!r}")
+    result: list[str] = []
+    for i, v in enumerate(value):
+        if not isinstance(v, str) or not v.strip():
+            raise ConfigError(f"{path}[{i}]: expected a non-empty string, got {v!r}")
+        result.append(v.strip())
+    return tuple(result)
+
+
+def _check_unique_prompts(cfg: ObjectsConfig) -> None:
+    """Один текст промпта — один класс детектора: повтор у двух label или в фоне — ошибка."""
+    owner: dict[str, str] = {}
+    entries = [(p.label, t) for p in cfg.prompts for t in p.prompts]
+    entries += [("<background>", t) for t in cfg.detector.background_prompts]
+    for label, text in entries:
+        key = text.casefold()
+        if key in owner and owner[key] != label:
+            raise ConfigError(f"objects: prompt {text!r} is used by both {owner[key]!r} and {label!r}")
+        owner[key] = label
 
 
 def _parse_depth(s: _Section) -> DepthConfig:

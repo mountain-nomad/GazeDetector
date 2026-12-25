@@ -1,17 +1,21 @@
 """Визуализация (FR-7). Этап 1: HUD с FPS и статусом источника. Этап 2: точки век и радужек, bbox лица.
 Этап 3: точка E и оси головы (X — красная, Y — зелёная, forward — синяя).
 Этап 4: стрелка взгляда G из E (циан; серый при моргании / confidence 0) и тонкие стрелки каждого глаза.
+Этап 5: боксы объектов (цвет по label; серые, если снапшот устарел) и подписи `BALL #3 0.62`.
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
 2. геометрия в координатах исходного кадра (`_draw_scene`: точки лица, боксы, векторы — этапы 2–8);
 3. зеркалирование, если `output.mirror_display`;
-4. HUD-текст поверх уже зеркального изображения (иначе текст был бы перевёрнут).
+4. подписи к геометрии (label/ID объектов) — в зеркальных координатах (`mirror_box`), иначе текст
+   был бы перевёрнут;
+5. HUD-текст поверх уже зеркального изображения.
 Здесь только рисование; `cv2.imshow` вызывает `main.py` из главного потока.
 """
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -20,7 +24,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 from src.config import OutputConfig
-from src.contracts import CameraIntrinsics, FaceLandmarks, GazeObs, HeadPose, Vec3
+from src.contracts import (
+    BBox,
+    CameraIntrinsics,
+    FaceLandmarks,
+    GazeObs,
+    HeadPose,
+    TrackedObject,
+    Vec3,
+    target_name,
+)
 from src.face_topology import (
     LEFT_EYE,
     LEFT_IRIS,
@@ -51,6 +64,16 @@ _GAZE_ARROW = 0.35
 _EYE_ARROW = 0.12
 """То же для стрелок отдельных глаз."""
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
+_LABEL_COLORS: tuple[tuple[int, int, int], ...] = (
+    (0, 165, 255),  # оранжевый
+    (255, 0, 200),  # фиолетовый
+    (0, 255, 120),  # салатовый
+    (255, 160, 60),  # голубой
+    (60, 60, 255),  # красный
+    (0, 230, 230),  # жёлтый
+    (200, 120, 255),  # розовый
+)
+"""Цвета боксов: label → цвет по crc32 (стабильно между запусками)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,12 +104,15 @@ class Overlay:
         cam: CameraIntrinsics | None = None,
         gaze: GazeObs | None = None,
         eye_rays: Sequence[tuple[Vec3, Vec3]] = (),
+        objects: Sequence[TrackedObject] = (),
+        objects_stale: bool = False,
     ) -> Image:
         """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала.
 
         `face` — точки лица этого кадра (этап 2), `pose` — поза головы (этап 3), `gaze` — взгляд (этап 4),
         `eye_rays` — (начало, направление) лучей отдельных глаз для отладки; 3D рисуется при заданной `cam`.
-        Всё рисуется в координатах исходного кадра до зеркалирования.
+        `objects` — объекты последнего снапшота (этап 5), `objects_stale` — снапшот старше `stale_after_s`.
+        Геометрия рисуется в координатах исходного кадра до зеркалирования, подписи — после.
         """
         if image is None:
             canvas = self._placeholder(fallback_size)
@@ -94,8 +120,11 @@ class Overlay:
             canvas = image.copy()
             if self._enabled:
                 self._draw_scene(canvas, face, pose, cam, gaze, eye_rays)
+                _draw_object_boxes(canvas, objects, objects_stale)
             if self._mirror:
                 canvas = cv2.flip(canvas, 1)
+            if self._enabled:
+                _draw_object_labels(canvas, objects, objects_stale, mirrored=self._mirror)
         if self._enabled or image is None:
             self._draw_hud(canvas, hud)
         return canvas
@@ -218,6 +247,48 @@ def _draw_gaze(
         _draw_arrow(canvas, origin, direction, _EYE_ARROW * w, cam, _YELLOW, lw)
     color = _GREY if gaze.is_blink or gaze.confidence <= 0 else _CYAN
     _draw_arrow(canvas, gaze.E, gaze.G, _GAZE_ARROW * w, cam, color, lw + 2)
+
+
+def mirror_box(box: BBox, width: int) -> BBox:
+    """Бокс исходного кадра → бокс в зеркальном (по горизонтали) кадре ширины `width`: x → w − 1 − x."""
+    x1, y1, x2, y2 = box
+    return (width - 1 - x2, y1, width - 1 - x1, y2)
+
+
+def label_color(label: str) -> tuple[int, int, int]:
+    """Стабильный цвет label (BGR)."""
+    return _LABEL_COLORS[zlib.crc32(label.encode("utf-8")) % len(_LABEL_COLORS)]
+
+
+def object_caption(obj: TrackedObject) -> str:
+    """Подпись бокса: `BALL #3 0.62`."""
+    return f"{target_name(obj.label)} #{obj.track_id} {obj.score:.2f}"
+
+
+def _draw_object_boxes(canvas: Image, objects: Sequence[TrackedObject], stale: bool) -> None:
+    """Боксы объектов в координатах исходного кадра (до зеркалирования)."""
+    lw = max(1, round(canvas.shape[1] / 1280)) + 1
+    for obj in objects:
+        x1, y1, x2, y2 = (round(v) for v in obj.bbox_px)
+        color = _GREY if stale else label_color(obj.label)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, lw, cv2.LINE_AA)
+
+
+def _draw_object_labels(
+    canvas: Image, objects: Sequence[TrackedObject], stale: bool, *, mirrored: bool
+) -> None:
+    """Подписи боксов — после зеркалирования (текст не перевёрнут), у левого верхнего угла бокса на экране."""
+    h, w = canvas.shape[:2]
+    scale = _font_scale(canvas) * 0.85
+    (_, th), _ = cv2.getTextSize("Ag", _FONT, scale, 1)
+    for obj in objects:
+        box = mirror_box(obj.bbox_px, w) if mirrored else obj.bbox_px
+        x = max(0, round(box[0]))
+        y = round(box[1]) - 6
+        if y - th < 0:  # бокс у верхнего края — подпись внутри бокса
+            y = min(h - 2, round(box[1]) + th + 6)
+        color = _GREY if stale else label_color(obj.label)
+        _put_text(canvas, object_caption(obj), (x, y), scale, color)
 
 
 def _font_scale(canvas: Image) -> float:

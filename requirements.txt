@@ -8,12 +8,14 @@ pyyaml
 # этап 2–4: лицо и взгляд
 mediapipe
 
-# этап 5: детекция и трекинг
-# ultralytics
-# supervision
+# этап 5: детекция (YOLO-World; ⚠️ лицензия ultralytics — AGPL-3.0). Трекер ByteTrack — свой, без supervision.
+ultralytics==8.4.255
+torch==2.16.0
+torchvision==0.29.2
+# текстовый энкодер YOLO-World для set_classes; без него ultralytics ставит пакет через pip прямо во время работы
+clip @ git+https://github.com/ultralytics/CLIP.git@25968bb5a14158f9f76beef10621946a54195a18
 
-# этап 6: глубина
-# torch
+# этап 6: глубина (torch уже закреплён выше)
 # transformers
 
 # разработка
