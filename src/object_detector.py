@@ -93,15 +93,20 @@ def to_detections(
     return result
 
 
-def resolve_device(requested: str, *, mps_ok: bool, cuda_ok: bool) -> str:
-    """'auto' → cuda > mps > cpu; явное устройство — как есть, если доступно, иначе cpu."""
+def resolve_device(
+    requested: str, *, mps_ok: bool, cuda_ok: bool, key: str = "objects.detector.device"
+) -> str:
+    """'auto' → cuda > mps > cpu; явное устройство — как есть, если доступно, иначе cpu.
+
+    `key` — ключ конфига для warning (этап 6 переиспользует для `depth.device`).
+    """
     if requested == "auto":
         return "cuda" if cuda_ok else "mps" if mps_ok else "cpu"
     if requested == "cuda" and not cuda_ok:
-        log.warning("objects.detector.device=cuda is not available, using cpu")
+        log.warning("%s=cuda is not available, using cpu", key)
         return "cpu"
     if requested == "mps" and not mps_ok:
-        log.warning("objects.detector.device=mps is not available, using cpu")
+        log.warning("%s=mps is not available, using cpu", key)
         return "cpu"
     return requested
 

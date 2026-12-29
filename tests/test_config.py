@@ -97,6 +97,11 @@ def test_calibrated_intrinsics_same_size_and_scaled(raw: dict[str, Any]) -> None
         (lambda r: r["source"].pop("height"), "source.height: missing"),
         (lambda r: r["camera"].update(hfov_deg=180), "camera.hfov_deg"),
         (lambda r: r["depth"].update(method="lidar"), "depth.method"),
+        (lambda r: r["depth"].update(input_size=300), "multiple of 14"),
+        (lambda r: r["depth"].update(every_n_steps=0), "depth.every_n_steps"),
+        (lambda r: r["depth"].update(inner_frac=0), "depth.inner_frac"),
+        (lambda r: r["depth"]["track_smoothing"].pop("beta"), "depth.track_smoothing.beta: missing"),
+        (lambda r: r["depth"].pop("cache_dir"), "depth.cache_dir: missing"),
         (lambda r: r["decision"].update(theta_base_deg=30.0), "theta_base_deg"),
         (lambda r: r["robot"].update(offset_m=[0, 0]), "robot.offset_m"),
         (lambda r: r["debug"].update(enabled="yes"), "debug.enabled"),
@@ -167,7 +172,11 @@ def test_resolve_source_none_keeps_config(raw: dict[str, Any]) -> None:
 
 
 def test_new_object_only_via_config(raw: dict[str, Any]) -> None:
-    raw["objects"]["prompts"].append({"label": "cup", "prompts": ["cup", "mug"], "typical_size_m": 0.1})
+    # label, которого нет в config.yaml (словарь объектов пользователь расширяет сам)
+    assert all(p["label"] != "umbrella" for p in raw["objects"]["prompts"])
+    raw["objects"]["prompts"].append(
+        {"label": "umbrella", "prompts": ["umbrella", "folded umbrella"], "typical_size_m": 0.3}
+    )
     cfg = parse_config(raw)
-    assert cfg.objects.prompts[-1].label == "cup"
-    assert cfg.objects.prompts[-1].prompts == ("cup", "mug")
+    assert cfg.objects.prompts[-1].label == "umbrella"
+    assert cfg.objects.prompts[-1].prompts == ("umbrella", "folded umbrella")

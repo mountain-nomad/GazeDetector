@@ -106,11 +106,38 @@ objects:
     - label: fork
       prompts: ["fork"]
       typical_size_m: 0.18
+    - label: mug          # кружка; typical_size_m — большая сторона с ручкой
+      prompts: ["mug", "cup", "coffee mug"]
+      typical_size_m: 0.12
+    - label: apple
+      prompts: ["apple"]
+      typical_size_m: 0.08
+    - label: spoon        # столовая ложка
+      prompts: ["spoon"]
+      typical_size_m: 0.18
+    - label: bottle
+      prompts: ["bottle"]
+      typical_size_m: 0.32
 
 depth:
   method: fused           # size_prior | monocular | fused
+  # только Small (Apache-2.0); Base/Large — CC-BY-NC. Отдаёт относительную обратную глубину d ≈ a/Z + b.
   model: depth-anything/Depth-Anything-V2-Small-hf
-  device: auto
+  device: auto            # auto | cpu | mps | cuda; mps с ошибкой → cpu с warning
+  cache_dir: models/hf    # этап 6: кэш весов Hugging Face
+  input_size: 364         # этап 6: короткая сторона входа модели, px (кратно 14; по умолчанию у модели 518)
+  every_n_steps: 1        # этап 6: модель раз в N шагов конвейера объектов; size prior — каждый шаг
+  mono_keep_s: 1.0        # этап 6: монокулярная Z трека годна столько секунд на шагах без модели
+  inner_frac: 0.5         # этап 6: глубина объекта — медиана карты по центральной доле бокса (по каждой стороне)
+  face_window_px: 6       # этап 6: d лица — медиана карты в окне ±N px кадра вокруг проекции E (переносица)
+  face_rel_sigma: 0.07    # этап 6: отн. СКО Z лица как якоря масштаба
+  size_prior_rel_sigma: 0.25   # этап 6: отн. СКО Z по typical_size_m (размеры предметов разные, поворот, рука)
+  monocular_rel_sigma: 0.15    # этап 6: отн. СКО монокулярной Z при ≥2 якорях; при одном якоре (b = 0) — ×2
+  max_disagreement: 0.4   # этап 6: |ln Z_mono − ln Z_size| больше — доверять size prior
+  track_smoothing:        # этап 6: One Euro по ln Z на track_id (сброс при новом ID)
+    min_cutoff: 0.5
+    beta: 0.5
+  track_forget_s: 3.0     # этап 6: состояние трека удаляется, если его не было дольше
 
 decision:
   theta_base_deg: 8.0     # θ_thr = min(theta_base + atan(r / |V|), theta_max)

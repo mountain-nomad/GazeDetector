@@ -15,8 +15,8 @@ torchvision==0.29.2
 # текстовый энкодер YOLO-World для set_classes; без него ultralytics ставит пакет через pip прямо во время работы
 clip @ git+https://github.com/ultralytics/CLIP.git@25968bb5a14158f9f76beef10621946a54195a18
 
-# этап 6: глубина (torch уже закреплён выше)
-# transformers
+# этап 6: глубина — Depth Anything V2 Small (Apache-2.0) через transformers; torch закреплён выше
+transformers==5.27.1
 
 # разработка
 pytest
