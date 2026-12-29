@@ -11,7 +11,10 @@
 Этап 3 — поза головы и точка E после лица. Этап 4 — взгляд G после позы. Этап 5 — объекты в своём потоке
 (`ObjectPipeline`): главный цикл отдаёт ему кадр с боксом лица и читает последний снапшот, не ожидая
 детектор. Этап 6 — глубина объектов в том же потоке; кадр отдаётся после позы головы, поза этого кадра —
-якорь масштаба. Этапы 7–8 добавляют обработку туда же.
+якорь масштаба. Этап 7 — решение по кадру (`GazeDecisionEngine`), секундное окно
+(`MajorityWindowAggregator`), лог CSV, строка в консоли раз в секунду и события смены цели
+(`EventDispatcher`).
+Этап 8 добавляет обработку туда же.
 `cv2.imshow` / `cv2.waitKey` — только здесь, в главном потоке (требование macOS).
 """
 
@@ -31,15 +34,26 @@ from src.config import AppConfig, ConfigError, intrinsics_for, load_config, reso
 from src.contracts import (
     CameraIntrinsics,
     DepthEstimator,
+    EventSink,
     FaceLandmarkDetector,
     FaceLandmarks,
+    FrameDecision,
     GazeObs,
     HeadPose,
     HeadPoseEstimator,
     ObjectsSnapshot,
+    SecondResult,
+    TargetChangeEvent,
     TrackedObject,
     Vec3,
 )
+from src.decision_engine import (
+    DecisionDebug,
+    GazeDecisionEngine,
+    MajorityWindowAggregator,
+    snapshot_is_fresh,
+)
+from src.events import CallbackSink, ConsoleSink, CsvLogSink, EventDispatcher, format_time
 from src.face_landmarks import MediaPipeFaceDetector
 from src.gaze_estimator import (
     GazeCalibration,
@@ -170,9 +184,19 @@ def run(
     *,
     display: bool,
     objects: ObjectPipeline | None = None,
+    events: EventDispatcher | None = None,
+    relative_time: bool = False,
 ) -> RunStats:
-    """Главный цикл. Возвращает статистику; источник должен быть запущен."""
+    """Главный цикл. Возвращает статистику; источник должен быть запущен.
+
+    `events` — куда отдавать секундные результаты (лог, консоль, callback); None — решение только в HUD.
+    `relative_time` — время в HUD как у файла (`HH:MM:SS` от начала), иначе местное.
+    """
     overlay = Overlay(cfg.output)
+    engine = GazeDecisionEngine(cfg.robot, cfg.decision, cfg.objects.stale_after_s)
+    aggregator = MajorityWindowAggregator(cfg.decision)
+    events = events if events is not None else EventDispatcher(())
+    last_decision: FrameDecision | None = None
     fps_meter = FpsMeter()
     stats = RunStats()
     fallback_size = (cfg.source.width, cfg.source.height)
@@ -235,16 +259,25 @@ def run(
                     gaze = gaze_estimator.estimate(face, pose, cam=cam)
                     stats.add_gaze((time.perf_counter() - t0) * 1000.0, gaze, robot)
                 last_gaze = gaze
+                # Этап 7: цель кадра → секундное окно → лог/события (окно закрывает первый кадр следующего).
+                snap = objects.latest() if objects is not None else None
+                decision = engine.decide(frame, gaze, snap)
+                last_decision = decision
+                result = aggregator.push(decision, fps_meter.fps(now))
+                if result is not None:
+                    events.publish(result)
                 if display:
-                    snap = objects.latest() if objects is not None else None
-                    stale = snap is not None and frame.ts - snap.ts > cfg.objects.stale_after_s
+                    stale = snap is not None and not snapshot_is_fresh(
+                        snap, frame.ts, cfg.objects.stale_after_s
+                    )
                     lines = (
+                        *_decision_lines(decision, engine.last_debug, events.last_result, relative_time),
                         *_face_lines(face, face_ms_ema, face_detector),
                         *_pose_lines(pose, head_pose),
                         *_gaze_lines(gaze, robot, gaze_estimator),
                         *_object_lines(objects, snap, frame.ts, now),
                     )
-                    hud = _hud(source, fps_meter, now, lines)
+                    hud = _hud(source, fps_meter, now, lines, events.last_result)
                     dbg = gaze_estimator.last_debug if gaze is not None else None
                     eye_rays = tuple((e.iris_3d, e.dir_cam) for e in dbg.eyes) if dbg is not None else ()
                     canvas = overlay.render(
@@ -286,6 +319,9 @@ def run(
                     face_ms_ema or 0.0,
                     " | ".join(
                         (
+                            *_decision_lines(
+                                last_decision, engine.last_debug, events.last_result, relative_time
+                            ),
                             *_pose_lines(last_pose, head_pose),
                             *_gaze_lines(last_gaze, robot),
                             *_object_lines(objects, objects.latest() if objects else None, None, now),
@@ -295,6 +331,10 @@ def run(
     except KeyboardInterrupt:
         log.info("interrupted")
     finally:
+        # Последняя (возможно неполная) секунда тоже в лог; по n_frames видно, что она короче.
+        result = aggregator.flush()
+        if result is not None:
+            events.publish(result)
         stats.elapsed_s = time.monotonic() - t_start
         if display:
             cv2.destroyAllWindows()
@@ -302,14 +342,59 @@ def run(
     return stats
 
 
-def _hud(source: OpenCVVideoSource, fps_meter: FpsMeter, now: float, extra: tuple[str, ...] = ()) -> HudInfo:
+def _hud(
+    source: OpenCVVideoSource,
+    fps_meter: FpsMeter,
+    now: float,
+    extra: tuple[str, ...] = (),
+    last_second: SecondResult | None = None,
+) -> HudInfo:
+    """`last_second` — последний секундный результат: его цель крупно на оверлее (этап 7)."""
     return HudInfo(
         fps=fps_meter.fps(now),
         connected=source.is_connected,
         source_id=source.source_id,
         frame_size=source.frame_size,
         extra_lines=extra,
+        target=last_second.target if last_second is not None else None,
     )
+
+
+def _decision_lines(
+    decision: FrameDecision | None,
+    dbg: DecisionDebug | None,
+    last_second: SecondResult | None,
+    relative_time: bool,
+) -> tuple[str, ...]:
+    """HUD решения: цель кадра (θ/порог), θ/порог всех целей (* — засчитана), последний секундный результат.
+
+    Только ASCII: шрифты Hershey в cv2.putText не рисуют «θ».
+    """
+    if decision is None:
+        return ("TARGET -",)
+    blink = "  BLINK (no vote)" if decision.state == "blink" else ""
+    targets = dbg.targets if dbg is not None else ()
+    key = _chosen_key(decision)
+    chosen = next((t for t in targets if t.key == key), None) if decision.theta_deg is not None else None
+    theta = f"  theta {chosen.theta_deg:.1f}/{chosen.thr_deg:.1f}" if chosen is not None else ""
+    lines = [f"TARGET {key}{theta}{blink}"]
+    if targets:
+        parts = " ".join(f"{t.key} {t.theta_deg:.1f}/{t.thr_deg:.1f}{'*' if t.hit else ''}" for t in targets)
+        stale_snap = dbg is not None and dbg.snapshot_age_s is not None and not dbg.objects_fresh
+        stale = "  objs stale" if stale_snap else ""
+        lines.append(f"theta/thr: {parts}{stale}")
+    if last_second is not None:
+        th = f" theta {last_second.theta_deg:.1f}" if last_second.theta_deg is not None else ""
+        lines.append(
+            f"SECOND {format_time(last_second.second, relative_time)} {last_second.target}"
+            f" conf {last_second.confidence:.2f}{th}"
+        )
+    return tuple(lines)
+
+
+def _chosen_key(decision: FrameDecision) -> str:
+    """'BALL#3' для объекта, иначе имя цели (ROBOT / NONE / NO_FACE)."""
+    return f"{decision.target}#{decision.track_id}" if decision.track_id is not None else decision.target
 
 
 def _face_lines(
@@ -485,6 +570,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             face_detector.close()
             return 2
+    relative_time = src_cfg.type == "file"
+    try:
+        events = _make_events(cfg, relative_time=relative_time)
+    except OSError as e:
+        log.error("output log %s: %s", cfg.output.log_path, e)
+        face_detector.close()
+        return 2
     source = OpenCVVideoSource(src_cfg)
     log.info("source: %s (type=%s)", source.source_id, src_cfg.type)
     source.start()
@@ -499,12 +591,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             gaze_estimator,
             display=not args.no_display,
             objects=objects,
+            events=events,
+            relative_time=relative_time,
         )
     finally:
         if objects is not None:
             objects.stop()
         source.stop()
         face_detector.close()
+        events.close()
     log.info(
         "done: frames=%d, elapsed=%.1fs, avg fps=%.1f, reconnects=%d, failed opens=%d, dropped=%d",
         stats.frames,
@@ -561,7 +656,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if objects is not None:
         _log_objects_summary(objects)
+    _log_decision_summary(events, cfg.output.log_path)
     return 0
+
+
+def _make_events(cfg: AppConfig, *, relative_time: bool) -> EventDispatcher:
+    """Лог CSV + строка в консоли раз в секунду; `output.events.callback` — события смены цели в callback."""
+    sinks: list[EventSink] = [
+        CsvLogSink(cfg.output.log_path, relative_time=relative_time),
+        ConsoleSink(relative_time=relative_time),
+    ]
+    if cfg.output.events.callback:
+
+        def on_change(event: TargetChangeEvent) -> None:
+            theta = f"theta {event.theta_deg:.1f}" if event.theta_deg is not None else "theta -"
+            log.info(
+                "EVENT %s %s -> %s (%s, conf %.2f)",
+                format_time(event.second, relative_time),
+                event.previous,
+                event.current,
+                theta,
+                event.confidence,
+            )
+
+        sinks.append(CallbackSink(on_change=on_change))
+    log.info("decision log: %s", cfg.output.log_path)
+    return EventDispatcher(sinks)
+
+
+def _log_decision_summary(events: EventDispatcher, log_path: str) -> None:
+    counts = ", ".join(f"{name} {n}" for name, n in events.target_counts.most_common()) or "-"
+    log.info(
+        "decision: %d s (%s); changes %d; sink errors %d; log %s",
+        events.n_seconds,
+        counts,
+        events.n_changes,
+        events.errors,
+        log_path,
+    )
 
 
 def _log_objects_summary(objects: ObjectPipeline) -> None:

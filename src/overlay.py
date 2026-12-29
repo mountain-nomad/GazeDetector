@@ -2,6 +2,7 @@
 Этап 3: точка E и оси головы (X — красная, Y — зелёная, forward — синяя).
 Этап 4: стрелка взгляда G из E (циан; серый при моргании / confidence 0) и тонкие стрелки каждого глаза.
 Этап 5: боксы объектов (цвет по label; серые, если снапшот устарел) и подписи `BALL #3 0.62`.
+Этап 7: текущий результат (цель последней секунды) — крупными зелёными буквами внизу по центру.
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
@@ -64,6 +65,8 @@ _GAZE_ARROW = 0.35
 _EYE_ARROW = 0.12
 """То же для стрелок отдельных глаз."""
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
+_TARGET_SCALE = 3.0
+"""Масштаб шрифта текущей цели при ширине кадра 1280 px."""
 _LABEL_COLORS: tuple[tuple[int, int, int], ...] = (
     (0, 165, 255),  # оранжевый
     (255, 0, 200),  # фиолетовый
@@ -87,6 +90,8 @@ class HudInfo:
     """Фактический (width, height) кадра источника."""
     extra_lines: tuple[str, ...] = ()
     """Дополнительные строки (следующие этапы: Гц объектов, задержка, текущая цель…)."""
+    target: str | None = None
+    """Этап 7: текущий результат (ROBOT / BALL / NONE / NO_FACE) — крупно внизу; None — не показывать."""
 
 
 class Overlay:
@@ -164,6 +169,8 @@ class Overlay:
         for text, col in lines:
             _put_text(canvas, text, (x, y), scale, col)
             y += step
+        if hud.target:
+            _draw_target(canvas, hud.target)
 
     def _placeholder(self, size: tuple[int, int]) -> Image:
         w, h = size
@@ -173,6 +180,18 @@ class Overlay:
         (tw, th), _ = cv2.getTextSize(text, _FONT, scale, 2)
         _put_text(canvas, text, ((w - tw) // 2, (h + th) // 2), scale, _RED)
         return canvas
+
+
+def _draw_target(canvas: Image, target: str) -> None:
+    """Цель крупными зелёными буквами внизу по центру (поверх зеркального кадра — текст не перевёрнут)."""
+    h, w = canvas.shape[:2]
+    scale = _TARGET_SCALE * w / 1280
+    thickness = max(2, round(3 * w / 1280))
+    (tw, th), base = cv2.getTextSize(target, _FONT, scale, thickness)
+    x = max(0, (w - tw) // 2)
+    y = h - base - max(8, round(0.03 * h))
+    cv2.putText(canvas, target, (x, y), _FONT, scale, _BLACK, thickness + 6, cv2.LINE_AA)
+    cv2.putText(canvas, target, (x, y), _FONT, scale, _GREEN, thickness, cv2.LINE_AA)
 
 
 def _draw_face(canvas: Image, face: FaceLandmarks) -> None:
