@@ -12,7 +12,8 @@ import numpy as np
 import pytest
 
 from src.config import ObjectsConfig, load_config
-from src.contracts import BBox, Detection, Frame, TrackedObject
+from src.contracts import BBox, CameraIntrinsics, Detection, Frame, HeadPose, TrackedObject
+from src.depth_estimator import MonoDepthEstimator
 from src.object_pipeline import ObjectPipeline
 from src.object_tracker import ByteTracker
 
@@ -135,3 +136,90 @@ def test_stop_without_frames_returns_quickly(objects_cfg: ObjectsConfig) -> None
     pipe.stop()
     assert time.monotonic() - t0 < 1.0
     assert pipe.latest() is None
+
+
+# --------------------------------------------------------------------------- этап 6: глубина в конвейере
+
+
+class RecordingDepth:
+    """Обёртка над MonoDepthEstimator: запоминает, что пришло в estimate (поток, cam, поза)."""
+
+    def __init__(self, inner: MonoDepthEstimator) -> None:
+        self.inner = inner
+        self.calls: list[tuple[int, CameraIntrinsics, HeadPose | None, str]] = []
+
+    def estimate(
+        self,
+        frame: Frame,
+        objects: Sequence[TrackedObject],
+        cam: CameraIntrinsics,
+        face_anchor: HeadPose | None,
+    ) -> list[TrackedObject]:
+        self.calls.append((frame.idx, cam, face_anchor, threading.current_thread().name))
+        return self.inner.estimate(frame, objects, cam, face_anchor)
+
+
+def make_with_depth(cfg: ObjectsConfig, det: SlowDetector) -> tuple[ObjectPipeline, RecordingDepth]:
+    full = load_config(REPO_CONFIG)
+    depth = RecordingDepth(MonoDepthEstimator(replace(full.depth, method="size_prior"), cfg.prompts))
+    tracker = ByteTracker(cfg.tracker, high_conf=cfg.detector.conf)
+    return ObjectPipeline(det, tracker, cfg, depth=depth), depth
+
+
+CAM = CameraIntrinsics(fx=900.0, fy=900.0, cx=640.0, cy=360.0, width=1280, height=720)
+POSE = HeadPose(
+    frame_idx=0,
+    ts=0.0,
+    R=np.diag([1.0, -1.0, -1.0]),
+    t=np.array([0.0, 0.0, 0.6]),
+    eye_center=np.array([0.0, 0.0, 0.6]),
+    forward=np.array([0.0, 0.0, -1.0]),
+    depth_source="fused",
+)
+
+
+def test_run_once_fills_3d_for_all_objects(objects_cfg: ObjectsConfig) -> None:
+    pipe, depth = make_with_depth(objects_cfg, SlowDetector(delay_s=0.0))
+    pipe.run_once(frame(0), FACE, cam=CAM, face_anchor=POSE)
+    snap = pipe.run_once(frame(1), FACE, cam=CAM, face_anchor=POSE)
+    assert snap.objects
+    for o in snap.objects:
+        assert o.center_3d is not None and o.center_3d.shape == (3,) and o.center_3d[2] > 0
+        assert o.radius_m is not None and o.radius_m > 0
+        assert o.depth_source == "size_prior"
+    ball = snap.objects[0]  # бокс 60 px, мяч 0.20 м → Z = 900·0.2/60 = 3.0 м
+    assert ball.center_3d is not None and ball.center_3d[2] == pytest.approx(3.0, rel=0.01)
+    assert depth.calls[-1][2] is POSE and depth.calls[-1][1] is CAM
+    avg, p95 = pipe.depth_ms_stats()
+    assert p95 >= avg >= 0.0 and len(pipe.depth_ms) == 2
+
+
+def test_without_cam_depth_is_skipped(objects_cfg: ObjectsConfig) -> None:
+    pipe, depth = make_with_depth(objects_cfg, SlowDetector(delay_s=0.0))
+    pipe.run_once(frame(0), FACE)
+    snap = pipe.run_once(frame(1), FACE)
+    assert not depth.calls
+    assert all(o.center_3d is None for o in snap.objects)
+
+
+def test_thread_passes_pose_of_the_same_frame(objects_cfg: ObjectsConfig) -> None:
+    cfg = replace(objects_cfg, detector=replace(objects_cfg.detector, rate_hz=20.0))
+    pipe, depth = make_with_depth(cfg, SlowDetector(delay_s=0.0))
+    poses: dict[int, HeadPose] = {}
+    pipe.start()
+    try:
+        t_end = time.monotonic() + 0.6
+        i = 0
+        while time.monotonic() < t_end:
+            poses[i] = replace(POSE, frame_idx=i)
+            pipe.submit(frame(i), FACE, cam=CAM, face_anchor=poses[i])
+            i += 1
+            time.sleep(1 / 30)
+    finally:
+        pipe.stop()
+    assert depth.calls
+    for idx, cam, pose, thread in depth.calls:
+        assert thread == "objects" and cam is CAM
+        assert pose is poses[idx]  # поза того же кадра, что и картинка
+    snap = pipe.latest()
+    assert snap is not None and all(o.center_3d is not None for o in snap.objects)

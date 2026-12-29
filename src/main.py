@@ -10,7 +10,8 @@
 Этап 1 — каркас: источник → FPS → оверлей → окно. Этап 2 — лицо (MediaPipe) в `run()`.
 Этап 3 — поза головы и точка E после лица. Этап 4 — взгляд G после позы. Этап 5 — объекты в своём потоке
 (`ObjectPipeline`): главный цикл отдаёт ему кадр с боксом лица и читает последний снапшот, не ожидая
-детектор. Этапы 6–8 добавляют обработку туда же.
+детектор. Этап 6 — глубина объектов в том же потоке; кадр отдаётся после позы головы, поза этого кадра —
+якорь масштаба. Этапы 7–8 добавляют обработку туда же.
 `cv2.imshow` / `cv2.waitKey` — только здесь, в главном потоке (требование macOS).
 """
 
@@ -29,12 +30,14 @@ import numpy as np
 from src.config import AppConfig, ConfigError, intrinsics_for, load_config, resolve_source
 from src.contracts import (
     CameraIntrinsics,
+    DepthEstimator,
     FaceLandmarkDetector,
     FaceLandmarks,
     GazeObs,
     HeadPose,
     HeadPoseEstimator,
     ObjectsSnapshot,
+    TrackedObject,
     Vec3,
 )
 from src.face_landmarks import MediaPipeFaceDetector
@@ -209,9 +212,6 @@ def run(
                 face = face_detector.process(frame)
                 face_ms = (time.perf_counter() - t0) * 1000.0
                 stats.add_face(face_ms, face is not None)
-                # Этап 5: кадр и бокс лица — потоку объектов (не блокирует); снапшот — последний готовый.
-                if objects is not None:
-                    objects.submit(frame, face.bbox_px if face is not None else None)
                 face_ms_ema = (
                     face_ms if face_ms_ema is None else face_ms_ema + _EMA_ALPHA * (face_ms - face_ms_ema)
                 )
@@ -222,6 +222,12 @@ def run(
                     pose = head_pose.estimate(face, cam)
                     stats.add_pose((time.perf_counter() - t0) * 1000.0, pose)
                 last_pose = pose
+                # Этапы 5–6: кадр, бокс лица, intrinsics и поза этого кадра (якорь масштаба глубины) — потоку
+                # объектов (не блокирует); снапшот — последний готовый.
+                if objects is not None:
+                    objects.submit(
+                        frame, face.bbox_px if face is not None else None, cam=cam, face_anchor=pose
+                    )
                 # Этап 4: взгляд G (intrinsics кадра передаются явно — протокол их не содержит).
                 gaze: GazeObs | None = None
                 if face is not None and pose is not None:
@@ -369,20 +375,63 @@ def _object_lines(
         return ()
     device = getattr(objects.detector, "device", "?")
     head = f"OBJ {objects.rate_hz(now):4.1f} Hz  det {objects.last_detect_ms:5.1f} ms  dev {device}"
+    depth = _depth_line(objects)
     if snap is None:
-        return (f"{head}  (waiting)",)
+        return (f"{head}  (waiting)", *depth)
     age = f"  age {frame_ts - snap.ts:.2f} s" if frame_ts is not None else ""
-    names = " ".join(f"{o.label}#{o.track_id}" for o in snap.objects)
-    return (f"{head}  n={len(snap.objects)}{age}", f"objects: {names}" if names else "objects: -")
+    names = " ".join(f"{o.label}#{o.track_id}{_z_tag(o)}" for o in snap.objects)
+    return (f"{head}  n={len(snap.objects)}{age}", *depth, f"objects: {names}" if names else "objects: -")
+
+
+_SOURCE_TAG = {"size_prior": "s", "monocular": "m", "fused": "f"}
+
+
+def _z_tag(o: TrackedObject) -> str:
+    """` 0.82m(f)` — Z центра и источник (s: size prior, m: monocular, f: fused)."""
+    if o.center_3d is None:
+        return ""
+    return f" {o.center_3d[2]:.2f}m({_SOURCE_TAG.get(o.depth_source or '', '?')})"
+
+
+def _depth_line(objects: ObjectPipeline) -> tuple[str, ...]:
+    """HUD глубины: время шага, метод, фит масштаба d = a/Z + b, якоря, по трекам Z size/mono."""
+    depth = objects.depth
+    if depth is None:
+        return ()
+    dbg = getattr(depth, "last_debug", None)
+    method, device = getattr(depth, "method", "?"), getattr(depth, "device", "-")
+    head = f"DEPTH {objects.last_depth_ms:5.1f} ms  {method}  dev {device}"
+    if dbg is None:
+        return (head,)
+    fit = f"a={dbg.fit.a:.3g} b={dbg.fit.b:+.3g}" if dbg.fit is not None else "fit -"
+    face = f"  face d={dbg.face_d:.3g} Z={dbg.face_z:.2f}" if dbg.face_d is not None and dbg.face_z else ""
+    model = f"model {dbg.model_ms:.0f} ms  " if dbg.model_ran else ""
+
+    def z(v: float | None) -> str:
+        return f"{v:.2f}" if v is not None else "-"
+
+    tracks = " ".join(f"#{t.track_id} s{z(t.z_size)}/m{z(t.z_mono)}" for t in dbg.tracks if t.fresh)
+    return (
+        f"{head}  {model}{fit} anchors={dbg.n_anchors}{face}",
+        f"depth: {tracks}" if tracks else "depth: -",
+    )
 
 
 def _make_objects(cfg: AppConfig) -> ObjectPipeline:
-    """Детектор (YOLO-World, ленивый импорт ultralytics) + ByteTrack + поток."""
+    """Детектор (YOLO-World, ленивый импорт ultralytics) + ByteTrack + глубина (этап 6) + поток."""
     from src.object_detector import YoloWorldDetector
 
     detector = YoloWorldDetector(cfg.objects)
     tracker = ByteTracker(cfg.objects.tracker, high_conf=cfg.objects.detector.conf)
-    return ObjectPipeline(detector, tracker, cfg.objects)
+    return ObjectPipeline(detector, tracker, cfg.objects, depth=_make_depth(cfg))
+
+
+def _make_depth(cfg: AppConfig) -> DepthEstimator:
+    """Size prior всегда; Depth Anything V2 (ленивый импорт transformers) — если method != size_prior."""
+    from src.depth_estimator import DepthAnythingModel, MonoDepthEstimator
+
+    model = DepthAnythingModel(cfg.depth) if cfg.depth.method != "size_prior" else None
+    return MonoDepthEstimator(cfg.depth, cfg.objects.prompts, model)
 
 
 def _make_gaze_estimator(cfg: AppConfig) -> GeometricGazeEstimator:
@@ -428,7 +477,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             objects = _make_objects(cfg)
         except Exception as e:  # ImportError (нет ultralytics), сбой загрузки модели и т.п.
-            log.error("object detector: %s: %s (run with --no-objects to skip)", type(e).__name__, e)
+            log.error(
+                "object detector / depth: %s: %s (run with --no-objects to skip, or set depth.method: "
+                "size_prior)",
+                type(e).__name__,
+                e,
+            )
             face_detector.close()
             return 2
     source = OpenCVVideoSource(src_cfg)
@@ -526,6 +580,38 @@ def _log_objects_summary(objects: ObjectPipeline) -> None:
         longest,
         getattr(tracker, "longest_track_desc", "") or "-",
     )
+    depth = objects.depth
+    if depth is None:
+        return
+    d_avg, d_p95 = objects.depth_ms_stats()
+    m_avg, m_p95 = depth.model_ms_stats() if hasattr(depth, "model_ms_stats") else (0.0, 0.0)
+    log.info(
+        "depth: method=%s dev=%s, step avg=%.1f ms p95=%.1f ms; model runs=%d avg=%.1f ms p95=%.1f ms, "
+        "errors=%d; detect+depth step avg=%.1f ms",
+        getattr(depth, "method", "?"),
+        getattr(depth, "device", "-"),
+        d_avg,
+        d_p95,
+        getattr(depth, "model_runs", 0),
+        m_avg,
+        m_p95,
+        getattr(depth, "model_errors", 0),
+        float(np.mean(objects.step_ms)) if objects.step_ms else 0.0,
+    )
+
+    def z(v: float | None) -> str:
+        return f"{v:.3f}" if v is not None else "-"
+
+    for t in getattr(depth, "track_summary", list)():
+        log.info(
+            "depth track %s: n=%d Z median=%.3f m (size prior %s, monocular %s) sources %s",
+            t.key,
+            t.n,
+            t.z_median,
+            z(t.z_size_median),
+            z(t.z_mono_median),
+            t.sources,
+        )
 
 
 if __name__ == "__main__":

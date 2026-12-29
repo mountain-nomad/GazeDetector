@@ -261,8 +261,9 @@ def label_color(label: str) -> tuple[int, int, int]:
 
 
 def object_caption(obj: TrackedObject) -> str:
-    """Подпись бокса: `BALL #3 0.62`."""
-    return f"{target_name(obj.label)} #{obj.track_id} {obj.score:.2f}"
+    """Подпись бокса: `BALL #3 0.62`; с глубиной (этап 6) — `BALL #3 0.62 0.84m`."""
+    z = f" {obj.center_3d[2]:.2f}m" if obj.center_3d is not None else ""
+    return f"{target_name(obj.label)} #{obj.track_id} {obj.score:.2f}{z}"
 
 
 def _draw_object_boxes(canvas: Image, objects: Sequence[TrackedObject], stale: bool) -> None:

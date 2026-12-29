@@ -222,8 +222,29 @@ class ObjectsConfig:
 @dataclass(frozen=True, slots=True)
 class DepthConfig:
     method: str
+    """'size_prior' | 'monocular' | 'fused'."""
     model: str
     device: str
+    cache_dir: str
+    """Этап 6: кэш весов Hugging Face."""
+    input_size: int
+    """Короткая сторона входа модели, px (кратно 14)."""
+    every_n_steps: int
+    """Монокулярная модель раз в N шагов конвейера объектов."""
+    mono_keep_s: float
+    """Сколько секунд монокулярная Z трека годна на шагах без модели."""
+    inner_frac: float
+    """Доля бокса (по каждой стороне) для медианы карты глубины."""
+    face_window_px: int
+    """Полуокно вокруг проекции E для d лица, px кадра."""
+    face_rel_sigma: float
+    size_prior_rel_sigma: float
+    monocular_rel_sigma: float
+    max_disagreement: float
+    """|ln Z_mono − ln Z_size| больше — доверять size prior."""
+    track_smoothing: OneEuroConfig
+    """One Euro по ln Z на track_id."""
+    track_forget_s: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,11 +642,28 @@ def _check_unique_prompts(cfg: ObjectsConfig) -> None:
 
 
 def _parse_depth(s: _Section) -> DepthConfig:
+    sm = s.section("track_smoothing")
+    smoothing = OneEuroConfig(min_cutoff=sm.float_("min_cutoff", gt=0.0), beta=sm.float_("beta", ge=0.0))
+    sm.warn_unknown()
     cfg = DepthConfig(
         method=s.str_("method", choices=DEPTH_METHODS),
         model=s.str_("model"),
         device=s.str_("device", choices=DEVICES),
+        cache_dir=s.str_("cache_dir"),
+        input_size=s.int_("input_size", ge=14),
+        every_n_steps=s.int_("every_n_steps", ge=1),
+        mono_keep_s=s.float_("mono_keep_s", ge=0.0),
+        inner_frac=s.float_("inner_frac", gt=0.0, le=1.0),
+        face_window_px=s.int_("face_window_px", ge=0),
+        face_rel_sigma=s.float_("face_rel_sigma", gt=0.0),
+        size_prior_rel_sigma=s.float_("size_prior_rel_sigma", gt=0.0),
+        monocular_rel_sigma=s.float_("monocular_rel_sigma", gt=0.0),
+        max_disagreement=s.float_("max_disagreement", gt=0.0),
+        track_smoothing=smoothing,
+        track_forget_s=s.float_("track_forget_s", gt=0.0),
     )
+    if cfg.input_size % 14 != 0:
+        raise ConfigError(f"depth.input_size: must be a multiple of 14, got {cfg.input_size}")
     s.warn_unknown()
     return cfg
 
