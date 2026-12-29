@@ -142,15 +142,18 @@ depth:
 decision:
   theta_base_deg: 8.0     # θ_thr = min(theta_base + atan(r / |V|), theta_max)
   theta_max_deg: 25.0
-  window_s: 1.0
+  window_s: 1.0           # окно по Frame.wall_ts; кадры с морганием не голосуют
   no_face_ratio: 0.5      # доля кадров без лица в окне, начиная с которой результат NO_FACE
+                          # этап 7: в окне одни моргания → цель прошлой секунды (confidence 0), без неё — NONE
 
 output:
+  # этап 7: строка в секунду time,target,theta_deg,confidence,fps,second,n_frames; файл дописывается,
+  # заголовок — у нового файла; time — местное время (live) или HH:MM:SS от начала файла
   log_path: logs/gaze_log.csv
   overlay: true
   mirror_display: true    # зеркалить только при показе
   events:
-    callback: true
+    callback: true        # этап 7: события смены цели в callback (сейчас — строка EVENT в лог; позже WebSocket/MQTT)
 
 debug:
   enabled: false
