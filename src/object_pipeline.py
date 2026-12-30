@@ -10,12 +10,15 @@
 вместе с боксом лица, intrinsics и позой головы **этого же кадра** (поза — якорь масштаба глубины). Снапшот
 публикуется уже с `center_3d`/`radius_m`.
 
-`run_once` — тот же шаг синхронно (оффлайн-режим этапа 8, тесты).
+`run_once` — тот же шаг синхронно (тесты). `synchronous=True` (оффлайн-режим этапа 8, `--offline`): потока
+нет, `submit` сам вызывает `run_once` на кадрах, где медиа-время пересекло сетку `1/rate_hz`
+(`floor(frame.ts · rate_hz)` сменился) — без wall-clock, поэтому прогон файла детерминирован.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -66,6 +69,8 @@ class ObjectPipeline:
         tracker: ObjectTracker,
         cfg: ObjectsConfig,
         depth: DepthEstimator | None = None,
+        *,
+        synchronous: bool = False,
     ) -> None:
         self._detector = detector
         self._tracker = tracker
@@ -73,6 +78,9 @@ class ObjectPipeline:
         self._warned_no_cam = False
         self._cfg = cfg
         self._period_s = 1.0 / cfg.detector.rate_hz
+        self._sync = synchronous
+        self._last_cell: int | None = None
+        """Синхронный режим: ячейка сетки `floor(ts · rate_hz)` последнего запуска."""
 
         self._cond = threading.Condition()
         self._pending: ObjectsInput | None = None
@@ -99,8 +107,12 @@ class ObjectPipeline:
 
     # ------------------------------------------------------------------ API главного потока
 
+    @property
+    def synchronous(self) -> bool:
+        return self._sync
+
     def start(self) -> None:
-        if self._thread is not None:
+        if self._sync or self._thread is not None:
             return
         self._thread = threading.Thread(target=self._run, name="objects", daemon=True)
         self._thread.start()
@@ -137,8 +149,14 @@ class ObjectPipeline:
     ) -> None:
         """Отдать кадр (с боксом лица, intrinsics и позой головы того же кадра) потоку объектов.
 
-        Не блокирует.
+        Не блокирует. В синхронном режиме — шаг конвейера здесь же, если кадр открыл новую ячейку сетки.
         """
+        if self._sync:
+            cell = math.floor(frame.ts * self._cfg.detector.rate_hz)
+            if cell != self._last_cell:
+                self._last_cell = cell
+                self._step(ObjectsInput(frame, face_bbox, cam, face_anchor))
+            return
         item = ObjectsInput(frame, face_bbox, cam, face_anchor)
         with self._cond:
             if self._pending is not None:
@@ -245,9 +263,15 @@ class ObjectPipeline:
             next_start += self._period_s
             if next_start <= started:
                 next_start = started + self._period_s
-            try:
-                self.run_once(item.frame, item.face_bbox, cam=item.cam, face_anchor=item.face_anchor)
-            except Exception:  # поток объектов не должен падать
-                self.errors += 1
-                log.exception("objects: pipeline step failed (%d errors)", self.errors)
+            if not self._step(item):
                 self._stop_evt.wait(_ERROR_PAUSE_S)
+
+    def _step(self, item: ObjectsInput) -> bool:
+        """`run_once` без исключений наружу (поток объектов и главный цикл не должны падать)."""
+        try:
+            self.run_once(item.frame, item.face_bbox, cam=item.cam, face_anchor=item.face_anchor)
+        except Exception:
+            self.errors += 1
+            log.exception("objects: pipeline step failed (%d errors)", self.errors)
+            return False
+        return True
