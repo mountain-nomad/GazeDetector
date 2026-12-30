@@ -14,6 +14,13 @@
 Сбой открытия или чтения → `is_connected=False`, `release()`, повтор с экспоненциальным backoff
 (`source.reconnect`); исключения наружу не выходят. `VideoCapture` открывается и освобождается только в
 потоке захвата.
+
+Сторож (этап 8, только live): `cap.read()` на зависшей вебкамере/потоке может блокировать поток захвата
+навсегда. Поток `watchdog[...]` следит за временем последнего кадра; нет кадров дольше
+`source.reconnect.read_timeout_s` → `is_connected=False`, `stalls += 1` и источник переоткрывается в
+**новом** потоке захвата (следующее поколение). Зависший поток брошен (daemon): когда `read()` вернётся,
+он увидит чужое поколение, сам освободит свой `VideoCapture` (в своём потоке — `release()` AVFoundation из
+чужого потока на macOS может зависнуть) и выйдет, не трогая общее состояние.
 """
 
 from __future__ import annotations
@@ -63,11 +70,17 @@ class OpenCVVideoSource:
         self._cond = threading.Condition()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        """Текущий поток захвата (последнего поколения)."""
+        self._watchdog: threading.Thread | None = None
 
-        # Состояние, разделяемое с потребителем (под self._cond).
+        # Состояние, разделяемое с потребителем и сторожем (под self._cond).
         self._slot: Frame | None = None
         self._eof = False
         self._connected = False
+        self._gen = 0
+        """Поколение потока захвата: общее состояние меняет только поток текущего поколения."""
+        self._last_frame_mono: float | None = None
+        """monotonic-время последнего кадра (или подключения) текущего поколения — для сторожа."""
 
         # Счётчики (пишет только поток захвата).
         self.frames_read = 0
@@ -78,6 +91,8 @@ class OpenCVVideoSource:
         """Сколько раз соединение восстановлено после потери."""
         self.failed_attempts = 0
         """Неудачных попыток открыть источник."""
+        self.stalls = 0
+        """Сколько раз сторож счёл live-источник зависшим (нет кадров дольше read_timeout_s)."""
         self.frame_size: tuple[int, int] | None = None
         """Фактический (width, height) последнего кадра."""
 
@@ -106,8 +121,15 @@ class OpenCVVideoSource:
             if self._stop_evt.is_set():
                 raise RuntimeError("OpenCVVideoSource cannot be restarted after stop()")
             return
-        self._thread = threading.Thread(target=self._run, name=f"capture[{self._source_id}]", daemon=True)
-        self._thread.start()
+        with self._cond:
+            thread = self._new_capture_locked(reconnected=False)
+        if thread is not None:
+            thread.start()
+        if self._cfg.type != "file":  # файл не зависает, а оффлайн-режим законно ждёт потребителя
+            self._watchdog = threading.Thread(
+                target=self._watch, name=f"watchdog[{self._source_id}]", daemon=True
+            )
+            self._watchdog.start()
 
     def read_latest(self, timeout: float | None = None) -> Frame | None:
         """Новый (ещё не отданный) кадр; None по таймауту, после конца файла или после stop()."""
@@ -126,11 +148,14 @@ class OpenCVVideoSource:
         self._stop_evt.set()
         with self._cond:
             self._cond.notify_all()
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(_JOIN_TIMEOUT_S)
-            if thread.is_alive():
-                log.warning("%s: capture thread did not stop in %.1fs", self._source_id, _JOIN_TIMEOUT_S)
+            threads = (self._thread, self._watchdog)  # брошенные (зависшие) потоки не ждём: они daemon
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(_JOIN_TIMEOUT_S)
+                if thread.is_alive():
+                    log.warning(
+                        "%s: thread %s did not stop in %.1fs", self._source_id, thread.name, _JOIN_TIMEOUT_S
+                    )
 
     def __enter__(self) -> OpenCVVideoSource:
         self.start()
@@ -144,27 +169,71 @@ class OpenCVVideoSource:
     ) -> None:
         self.stop()
 
+    # ------------------------------------------------------------------ сторож (этап 8)
+
+    def _new_capture_locked(self, *, reconnected: bool) -> threading.Thread | None:
+        """Под `_cond`: следующее поколение и его поток захвата (запустить после выхода из-под блокировки)."""
+        if self._stop_evt.is_set():
+            return None
+        self._gen += 1
+        self._last_frame_mono = None
+        thread = threading.Thread(
+            target=self._run,
+            args=(self._gen, reconnected),
+            name=f"capture[{self._source_id}]#{self._gen}",
+            daemon=True,
+        )
+        self._thread = thread
+        return thread
+
+    def _watch(self) -> None:
+        timeout = self._cfg.reconnect.read_timeout_s
+        period = min(0.25, timeout / 4.0)
+        while not self._stop_evt.wait(period):
+            with self._cond:
+                last = self._last_frame_mono
+                silent = time.monotonic() - last if last is not None else 0.0
+                if not (self._connected and silent > timeout):
+                    continue
+                self._connected = False
+                thread = self._new_capture_locked(reconnected=True)
+            self.stalls += 1
+            log.warning(
+                "%s: no frames for %.1fs, capture is hung: reopening in a new thread (stall %d)",
+                self._source_id,
+                silent,
+                self.stalls,
+            )
+            if thread is not None:
+                thread.start()
+
     # ------------------------------------------------------------------ поток захвата
 
-    def _run(self) -> None:
+    def _current(self, gen: int) -> bool:
+        """Поток поколения `gen` ещё актуален (не брошен сторожем и не остановлен)."""
+        return gen == self._gen and not self._stop_evt.is_set()
+
+    def _run(self, gen: int, ever_connected: bool) -> None:
         rc = self._cfg.reconnect
         delay = rc.initial_delay_s
-        ever_connected = False
-        while not self._stop_evt.is_set():
+        while self._current(gen):
             got_frames = False
             cap: cv2.VideoCapture | None = None
             try:
                 cap = self._open()
                 if cap is not None:
-                    got_frames = self._read_loop(cap, reconnected=ever_connected)
+                    got_frames = self._read_loop(cap, gen, reconnected=ever_connected)
             except Exception:  # поток захвата не должен падать
                 log.exception("%s: unexpected error in capture thread", self._source_id)
             finally:
                 if cap is not None:
                     cap.release()
-                self._set_connected(False)
+                self._set_connected(gen, False)
 
             if self._stop_evt.is_set():
+                break
+            if gen != self._gen:
+                log.info("%s: abandoned capture thread #%d exited", self._source_id, gen)
                 break
             if got_frames:
                 ever_connected = True
@@ -219,8 +288,8 @@ class OpenCVVideoSource:
             return None
         return cap
 
-    def _read_loop(self, cap: cv2.VideoCapture, *, reconnected: bool) -> bool:
-        """Читать кадры до сбоя/конца файла/stop. Возвращает True, если прочитан хоть один кадр."""
+    def _read_loop(self, cap: cv2.VideoCapture, gen: int, *, reconnected: bool) -> bool:
+        """Читать кадры до сбоя/конца файла/stop/смены поколения. True, если прочитан хоть один кадр."""
         is_file = self._cfg.type == "file"
         realtime = is_file and self._cfg.realtime_file_playback
         file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
@@ -230,37 +299,39 @@ class OpenCVVideoSource:
         play_start: float | None = None  # monotonic-время, соответствующее медиа-времени 0
         got = False
 
-        while not self._stop_evt.is_set():
+        while self._current(gen):
             ok, image = cap.read()
             if not ok or image is None:
                 return got
             now_mono, now_wall = time.monotonic(), time.time()
 
+            t: float  # время кадра до приведения к строго возрастающему (под блокировкой в _publish)
+            wall_ts: float | None  # None → wall_ts = ts (файл)
             if is_file:
                 pos_s = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-                media_t = (
-                    pos_s if math.isfinite(pos_s) and pos_s > self._last_ts else file_frame_no / file_fps
-                )
-                ts = wall_ts = self._monotonic_ts(media_t)
+                t = pos_s if math.isfinite(pos_s) and pos_s > self._last_ts else file_frame_no / file_fps
+                wall_ts = None
                 file_frame_no += 1
             else:
-                ts, wall_ts = self._monotonic_ts(now_mono), now_wall
+                t, wall_ts = now_mono, now_wall
 
             if not got:
                 got = True
                 h, w = image.shape[:2]
-                self._set_connected(True)
+                if not self._set_connected(gen, True):
+                    return got
                 if reconnected:
                     self.reconnects += 1
                 log.info("%s: connected, frame %dx%d", self._source_id, w, h)
 
             if realtime:
                 if play_start is None:
-                    play_start = now_mono - ts
-                if self._stop_evt.wait(max(0.0, play_start + ts - time.monotonic())):
+                    play_start = now_mono - t
+                if self._stop_evt.wait(max(0.0, play_start + t - time.monotonic())):
                     return got
 
-            self._publish(self._make_frame(image, ts, wall_ts))
+            if not self._publish(gen, image, t, wall_ts):
+                return got
         return got
 
     def _make_frame(self, image: NDArray[np.uint8], ts: float, wall_ts: float) -> Frame:
@@ -276,21 +347,36 @@ class OpenCVVideoSource:
         self._last_ts = t
         return t
 
-    def _publish(self, frame: Frame) -> None:
+    def _publish(self, gen: int, image: NDArray[np.uint8], t: float, wall_ts: float | None) -> bool:
+        """Положить кадр в слот, если поколение `gen` текущее. False — поток брошен или остановлен.
+
+        Кадр (idx, строго возрастающий ts) создаётся под блокировкой: брошенный поток, вернувшийся из
+        `read()` одновременно со сменой поколения, не испортит счётчики.
+        """
         offline = self._cfg.type == "file" and not self._cfg.realtime_file_playback
         with self._cond:
             if offline:
-                self._cond.wait_for(lambda: self._slot is None or self._stop_evt.is_set())
-                if self._stop_evt.is_set():
-                    return
+                self._cond.wait_for(lambda: self._slot is None or not self._current(gen))
+            if not self._current(gen):
+                return False
+            ts = self._monotonic_ts(t)
+            frame = self._make_frame(image, ts, ts if wall_ts is None else wall_ts)
             if self._slot is not None:
                 self.dropped += 1
             self._slot = frame
+            self._last_frame_mono = time.monotonic()
             self._cond.notify_all()
+            return True
 
-    def _set_connected(self, value: bool) -> None:
+    def _set_connected(self, gen: int, value: bool) -> bool:
+        """Статус соединения меняет только текущее поколение; False — поколение уже не текущее."""
         with self._cond:
+            if gen != self._gen:
+                return False
             self._connected = value
+            if value:
+                self._last_frame_mono = time.monotonic()  # отсчёт сторожа — от подключения
+            return True
 
     def _mark_eof(self) -> None:
         with self._cond:

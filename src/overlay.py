@@ -3,6 +3,8 @@
 Этап 4: стрелка взгляда G из E (циан; серый при моргании / confidence 0) и тонкие стрелки каждого глаза.
 Этап 5: боксы объектов (цвет по label; серые, если снапшот устарел) и подписи `BALL #3 0.62`.
 Этап 7: текущий результат (цель последней секунды) — крупными зелёными буквами внизу по центру.
+Этап 8 (FR-7): векторы решения из E — C (стрелка к роботу: белая, зелёная при выбранном роботе) и V (линия к
+центру выбранного объекта, зелёная), подсветка бокса выбранной цели; θ выбранной цели — в HUD (`main.py`).
 
 Порядок отрисовки в `Overlay.render` (сохранять на следующих этапах):
 1. копия незеркального кадра;
@@ -43,7 +45,7 @@ from src.face_topology import (
     RIGHT_IRIS,
     RIGHT_IRIS_CENTER,
 )
-from src.geometry import project
+from src.geometry import normalize, project
 
 Image = NDArray[np.uint8]
 
@@ -94,6 +96,29 @@ class HudInfo:
     """Этап 7: текущий результат (ROBOT / BALL / NONE / NO_FACE) — крупно внизу; None — не показывать."""
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class DecisionVis:
+    """Этап 8: что нарисовать о решении кадра (из `GazeDecisionEngine.last_debug`)."""
+
+    robot_pos: Vec3
+    """T_robot, м (при нулевом offset — центр камеры: проецировать нельзя, рисуется направлением)."""
+    chosen_pos: Vec3 | None = None
+    """Центр выбранной цели, м; None — цели нет (NONE / NO_FACE)."""
+    chosen_track_id: int | None = None
+    """ID выбранного объекта; None при заданном `chosen_pos` — выбран робот."""
+    theta_deg: float | None = None
+    thr_deg: float | None = None
+
+    @property
+    def robot_chosen(self) -> bool:
+        return self.chosen_pos is not None and self.chosen_track_id is None
+
+    @property
+    def object_id(self) -> int | None:
+        """ID выбранного объекта или None."""
+        return self.chosen_track_id if self.chosen_pos is not None else None
+
+
 class Overlay:
     def __init__(self, cfg: OutputConfig) -> None:
         self._enabled = cfg.overlay
@@ -111,12 +136,14 @@ class Overlay:
         eye_rays: Sequence[tuple[Vec3, Vec3]] = (),
         objects: Sequence[TrackedObject] = (),
         objects_stale: bool = False,
+        decision: DecisionVis | None = None,
     ) -> Image:
         """Картинка для показа. `image=None` → заглушка размера `fallback_size` (w, h), пока нет сигнала.
 
         `face` — точки лица этого кадра (этап 2), `pose` — поза головы (этап 3), `gaze` — взгляд (этап 4),
         `eye_rays` — (начало, направление) лучей отдельных глаз для отладки; 3D рисуется при заданной `cam`.
         `objects` — объекты последнего снапшота (этап 5), `objects_stale` — снапшот старше `stale_after_s`.
+        `decision` — векторы C/V и выбранная цель кадра (этап 8).
         Геометрия рисуется в координатах исходного кадра до зеркалирования, подписи — после.
         """
         if image is None:
@@ -124,8 +151,9 @@ class Overlay:
         else:
             canvas = image.copy()
             if self._enabled:
-                self._draw_scene(canvas, face, pose, cam, gaze, eye_rays)
-                _draw_object_boxes(canvas, objects, objects_stale)
+                chosen_id = decision.object_id if decision is not None and not objects_stale else None
+                _draw_object_boxes(canvas, objects, objects_stale, chosen_id)
+                self._draw_scene(canvas, face, pose, cam, gaze, eye_rays, decision)
             if self._mirror:
                 canvas = cv2.flip(canvas, 1)
             if self._enabled:
@@ -144,13 +172,19 @@ class Overlay:
         cam: CameraIntrinsics | None = None,
         gaze: GazeObs | None = None,
         eye_rays: Sequence[tuple[Vec3, Vec3]] = (),
+        decision: DecisionVis | None = None,
     ) -> None:
-        """Геометрия в координатах исходного (незеркального) кадра. Этапы 2–4: лицо, поза головы, взгляд."""
+        """Геометрия в координатах исходного (незеркального) кадра.
+
+        Этапы 2–4: лицо, поза головы, взгляд; этап 8: векторы решения C и V (под стрелкой G).
+        """
         if face is not None:
             _draw_face(canvas, face)
         if pose is not None and cam is not None:
             _draw_head_pose(canvas, pose, cam)
         if gaze is not None and cam is not None:
+            if decision is not None:
+                _draw_decision(canvas, gaze.E, decision, cam)
             _draw_gaze(canvas, gaze, eye_rays, cam)
 
     def _draw_hud(self, canvas: Image, hud: HudInfo) -> None:
@@ -268,6 +302,34 @@ def _draw_gaze(
     _draw_arrow(canvas, gaze.E, gaze.G, _GAZE_ARROW * w, cam, color, lw + 2)
 
 
+def _draw_decision(canvas: Image, E: Vec3, vis: DecisionVis, cam: CameraIntrinsics) -> None:
+    """C — стрелка из E к роботу, V — линия из E в центр выбранного объекта (этап 8).
+
+    C рисуется направлением (как G, по x/y-компонентам), а не до T_robot: робот — это камера, луч из E в
+    центр проекции проецируется в точку E. Смотрит на робота → стрелки G и C совпадают.
+    """
+    if E[2] <= 0:
+        return
+    lw = max(1, round(canvas.shape[1] / 1280))
+    w = canvas.shape[1]
+    try:
+        to_robot = normalize(vis.robot_pos - E)
+    except ValueError:
+        to_robot = None
+    if to_robot is not None:
+        color, thick = (_GREEN, lw + 8) if vis.robot_chosen else (_WHITE, lw)  # выбран: зелёный ореол под G
+        _draw_arrow(canvas, E, to_robot, _GAZE_ARROW * w, cam, color, thick)
+    T = vis.chosen_pos
+    if T is None or vis.chosen_track_id is None or T[2] <= 0.01:
+        return
+    e_px, t_px = project(E, cam), project(T, cam)
+    e = (round(float(e_px[0])), round(float(e_px[1])))
+    t = (round(float(t_px[0])), round(float(t_px[1])))
+    cv2.line(canvas, e, t, _BLACK, lw + 4, cv2.LINE_AA)
+    cv2.line(canvas, e, t, _GREEN, lw + 2, cv2.LINE_AA)
+    cv2.circle(canvas, t, lw + 4, _GREEN, -1, cv2.LINE_AA)
+
+
 def mirror_box(box: BBox, width: int) -> BBox:
     """Бокс исходного кадра → бокс в зеркальном (по горизонтали) кадре ширины `width`: x → w − 1 − x."""
     x1, y1, x2, y2 = box
@@ -285,13 +347,19 @@ def object_caption(obj: TrackedObject) -> str:
     return f"{target_name(obj.label)} #{obj.track_id} {obj.score:.2f}{z}"
 
 
-def _draw_object_boxes(canvas: Image, objects: Sequence[TrackedObject], stale: bool) -> None:
-    """Боксы объектов в координатах исходного кадра (до зеркалирования)."""
+def _draw_object_boxes(
+    canvas: Image, objects: Sequence[TrackedObject], stale: bool, chosen_id: int | None = None
+) -> None:
+    """Боксы объектов в координатах исходного кадра (до зеркалирования); выбранный — толще, в белой рамке."""
     lw = max(1, round(canvas.shape[1] / 1280)) + 1
     for obj in objects:
         x1, y1, x2, y2 = (round(v) for v in obj.bbox_px)
         color = _GREY if stale else label_color(obj.label)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, lw, cv2.LINE_AA)
+        if chosen_id is not None and obj.track_id == chosen_id:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), _WHITE, 3 * lw + 2, cv2.LINE_AA)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2 * lw, cv2.LINE_AA)
+        else:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, lw, cv2.LINE_AA)
 
 
 def _draw_object_labels(

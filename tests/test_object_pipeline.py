@@ -223,3 +223,40 @@ def test_thread_passes_pose_of_the_same_frame(objects_cfg: ObjectsConfig) -> Non
         assert pose is poses[idx]  # поза того же кадра, что и картинка
     snap = pipe.latest()
     assert snap is not None and all(o.center_3d is not None for o in snap.objects)
+
+
+# ---------------------------------------------------------------- этап 8: синхронный режим (--offline)
+
+
+def test_synchronous_mode_runs_on_media_time_grid(objects_cfg: ObjectsConfig) -> None:
+    """Без потока и wall-clock: шаг на первом кадре каждой ячейки floor(ts · rate_hz), в вызывающем потоке."""
+    det = SlowDetector(delay_s=0.0)
+    pipe, depth = make_with_depth(objects_cfg, det)
+    pipe = ObjectPipeline(det, pipe.tracker, objects_cfg, depth=depth, synchronous=True)
+    pipe.start()
+    assert pipe.synchronous and pipe._thread is None
+    rate = objects_cfg.detector.rate_hz
+    for i in range(60):  # 2 с по 30 Гц, медиа-время с 0
+        f = Frame(image=_IMG, ts=i / 30.0, wall_ts=i / 30.0, idx=i, source_id="file")
+        pipe.submit(f, FACE, cam=CAM, face_anchor=POSE)
+        snap = pipe.latest()
+        assert snap is not None and snap.ts <= f.ts  # снапшот готов сразу, не из будущего
+    expected = sorted({min(i for i in range(60) if int(i / 30.0 * rate) == c) for c in range(int(2 * rate))})
+    assert det.calls == expected
+    assert len(det.calls) == int(2 * rate)
+    assert det.thread_names == {threading.current_thread().name}
+    assert {c[3] for c in depth.calls} == {threading.current_thread().name}
+    pipe.stop()
+
+
+def test_synchronous_mode_survives_detector_error(objects_cfg: ObjectsConfig) -> None:
+    det = SlowDetector(delay_s=0.0, fail_on={1})
+    pipe = ObjectPipeline(
+        det,
+        ByteTracker(objects_cfg.tracker, high_conf=objects_cfg.detector.conf),
+        objects_cfg,
+        synchronous=True,
+    )
+    for i in range(12):
+        pipe.submit(Frame(image=_IMG, ts=i / 10.0, wall_ts=i / 10.0, idx=i, source_id="file"), FACE)
+    assert pipe.errors == 1 and pipe.runs == len(det.calls) - 1
